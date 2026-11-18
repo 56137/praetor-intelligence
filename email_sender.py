@@ -30,13 +30,12 @@ def enviar_reporte_por_email(email_cliente, dominio, pdf_filename):
     print(f"📧 SMTP_USER: {SMTP_USER[:5]}... (oculto)")
     print(f"📧 SMTP_PASSWORD: {'*' * 8 if SMTP_PASSWORD else 'NO_CONFIGURADO'}")
     
-    # Si no hay credenciales, modo desarrollo
+    # Si no hay credenciales SMTP configuradas, NO simular éxito
     if not SMTP_USER or not SMTP_PASSWORD:
-        print(f"⚠️ [MODO DESARROLLO] Credenciales no configuradas")
-        print(f"📧 Email simulado para {email_cliente}")
+        print(f"⚠️ [SMTP NO CONFIGURADO] No se puede enviar email a {email_cliente}")
         print(f"   Asunto: Reporte PRAETOR - {dominio}")
         print(f"   Adjunto: {pdf_filename}")
-        return True
+        return False
     
     try:
         # Crear mensaje

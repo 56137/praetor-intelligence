@@ -1,22 +1,57 @@
-# Secrets — NEVER commit these
+# Credentials and private configuration — never commit these
 .env
 .env.*
+!.env.example
 *.key
+*.pem
+*.p12
+*.pfx
+secrets/
+credentials*.json
+service-account*.json
+*service_account*.json
 
-# Python
+# Python caches and environments
 __pycache__/
-*.pyc
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
 
-# Customer / prospect data (PII)
+# Customer, prospect and operational PII — keep local only
 leads.json
-prospectos_ensenada.json
-prospectos_seguimiento.csv
+leads*.json
+leads*.csv
+scan_history.json
+clientes*.json
+clientes*.csv
+prospectos*.json
+prospectos*.csv
+prospectos_*.json
+prospectos_*.csv
+logistica_seguimiento.json
+PLANTILLAS_PROSPECCIÓN.txt
+analisis_praetor.json
+campaña_final_praetor.json
 
-# Generated / local
+# Private campaign source data and local exports
+campaigns/*.csv
+campaigns/*PIPELINE*.csv
+
+# Generated scan outputs, reports and local inventory
 *.pdf
 *.zip
 *.bak
 logs/
+pdf_reports/
+google.json
+reporte.json
 openai_report.json
+estructura.txt
+__noop*.txt
+_openai_integration_test_marker.txt
+OPENAI_TEST_PAYLOAD.txt
 VERDUGO FILES/
 VERDUGO_FILES_EXTRAIDOS/

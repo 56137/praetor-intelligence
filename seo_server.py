@@ -12,20 +12,38 @@ patch_landing(BASE_DIR / "en" / "index.html")
 patch_backend(BASE_DIR / "app.py")
 
 from flask import Response, redirect, send_file, jsonify, request
-from app import app
-from scan_target import scan_target
+from datetime import datetime
+import uuid
+from app import app, db_upsert_lead, find_lead_by_email
+from scan_target import SSRFBlockedError, _is_valid_domain, scan_target
 
-CANONICAL_HOST = "https://www.praetor.lat"
-RUNTIME_VERSION = "2026-08-22-scan-v4"
+CANONICAL_HOST = "https://praetor.lat"
+RUNTIME_VERSION = "2026-11-17-seo-v6"
 
 
 def seo_home():
     path = BASE_DIR / "landing.html"
     with path.open("r", encoding="utf-8") as f:
         html = f.read()
-    tags = f'''\n<link rel="canonical" href="{CANONICAL_HOST}/">\n<link rel="alternate" hreflang="es-MX" href="{CANONICAL_HOST}/">\n<link rel="alternate" hreflang="en" href="{CANONICAL_HOST}/en/">\n<link rel="alternate" hreflang="x-default" href="{CANONICAL_HOST}/">\n<meta property="og:locale" content="es_MX">\n<meta property="og:locale:alternate" content="en_US">\n<meta name="praetor-runtime" content="{RUNTIME_VERSION}">\n'''
-    html = html.replace("</head>", tags + "</head>", 1)
-    return Response(html, status=200, mimetype="text/html")
+    if 'rel="canonical"' not in html:
+        tags = (
+            f'\n<link rel="canonical" href="{CANONICAL_HOST}/">\n'
+            f'<link rel="alternate" hreflang="es-MX" href="{CANONICAL_HOST}/">\n'
+            f'<link rel="alternate" hreflang="en" href="{CANONICAL_HOST}/en/">\n'
+            f'<link rel="alternate" hreflang="x-default" href="{CANONICAL_HOST}/">\n'
+            f'<meta property="og:locale" content="es_MX">\n'
+            f'<meta property="og:locale:alternate" content="en_US">\n'
+        )
+        html = html.replace("</head>", tags + "</head>", 1)
+    if 'name="praetor-runtime"' not in html:
+        html = html.replace(
+            "</head>",
+            f'<meta name="praetor-runtime" content="{RUNTIME_VERSION}">\n</head>',
+            1,
+        )
+    resp = Response(html, status=200, mimetype="text/html")
+    resp.headers["Content-Language"] = "es-MX"
+    return resp
 
 
 if "home" in app.view_functions:
@@ -33,16 +51,17 @@ if "home" in app.view_functions:
 
 
 def _valid_domain(domain: str) -> bool:
-    if not domain or len(domain) > 253:
-        return False
-    return re.match(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}$", domain) is not None
+    return _is_valid_domain(domain)
 
 
 @app.route("/scan", methods=["POST"])
 def landing_scan():
     payload = request.get_json(silent=True) or {}
     raw_domain = str(payload.get("domain", "")).strip().lower()
-    domain = re.sub(r"^https?://", "", raw_domain).split("/", 1)[0]
+    domain = re.sub(r"^https?://", "", raw_domain).split("/", 1)[0].split(":", 1)[0]
+    email = str(payload.get("email", "")).strip()
+    if not re.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", email):
+        email = ""
 
     if not _valid_domain(domain):
         return jsonify({"error": "Dominio no válido. Usa un formato como empresa.com"}), 400
@@ -54,6 +73,8 @@ def landing_scan():
             fast_mode=True,
             depth="express",
         )
+        if not report.get("ip"):
+            return jsonify({"error": "No se pudo resolver el dominio solicitado.", "runtime_version": RUNTIME_VERSION}), 422
         report["ssl_ok"] = not bool((report.get("ssl") or {}).get("error"))
         report["spf_configured"] = bool(report.get("spf"))
         report["dmarc_configured"] = bool(report.get("dmarc"))
@@ -67,7 +88,25 @@ def landing_scan():
                 findings.append(error)
         report["key_findings"] = findings
         report["runtime_version"] = RUNTIME_VERSION
+
+        if email:
+            try:
+                _, existing = find_lead_by_email(email)
+                if not existing or existing.get("status") != "paid":
+                    db_upsert_lead({
+                        "email": email,
+                        "domain": domain,
+                        "report_id": (existing or {}).get("report_id") or uuid.uuid4().hex,
+                        "plan": "express",
+                        "status": "scanned",
+                        "created_at": datetime.now().isoformat(),
+                    })
+            except Exception:
+                pass
+
         return jsonify(report), 200
+    except SSRFBlockedError as exc:
+        return jsonify({"error": f"Dominio bloqueado por política de seguridad: {exc}", "runtime_version": RUNTIME_VERSION}), 400
     except Exception as exc:
         app.logger.exception("Landing scan failed for %s", domain)
         return jsonify({"error": f"El escaneo falló: {exc}", "runtime_version": RUNTIME_VERSION}), 500
@@ -89,7 +128,9 @@ def english_redirect():
 
 @app.route("/en/")
 def english_home():
-    return send_file(str(BASE_DIR / "en" / "index.html"), mimetype="text/html")
+    resp = send_file(str(BASE_DIR / "en" / "index.html"), mimetype="text/html")
+    resp.headers["Content-Language"] = "en"
+    return resp
 
 
 @app.route("/robots.txt")

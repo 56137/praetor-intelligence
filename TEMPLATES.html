@@ -1,7 +1,15 @@
 <!DOCTYPE html>
-<html>
+<html lang="es-MX">
 <head>
+<!-- Google Tag Manager -->
+<script>(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
+new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
+j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
+'https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);
+})(window,document,'script','dataLayer','GTM-T8ZJBWL8');</script>
+<!-- End Google Tag Manager -->
     <meta charset="UTF-8">
+    <meta name="robots" content="noindex,nofollow">
     <title>PRAETOR - Descarga tu Reporte</title>
     <style>
         body {
@@ -55,6 +63,10 @@
     </style>
 </head>
 <body>
+<!-- Google Tag Manager (noscript) -->
+<noscript><iframe src="https://www.googletagmanager.com/ns.html?id=GTM-T8ZJBWL8"
+height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
+<!-- End Google Tag Manager (noscript) -->
     <div class="box">
         <h1>✅ ¡PAGO CONFIRMADO!</h1>
         <p style="color:#888;">Tu reporte está listo para descargar</p>
@@ -78,6 +90,22 @@
 
     <script>
         const reportId = '{{ report_id }}';
+        const analyticsTxId = '{{ analytics_tx_id }}';
+        const verifiedPlan = '{{ plan }}';
+        const verifiedAmount = Number('{{ amount }}') || 2999;
+        const verifiedCurrency = '{{ currency }}' || 'MXN';
+        window.dataLayer = window.dataLayer || [];
+        if (analyticsTxId && !sessionStorage.getItem('praetor_purchase_' + analyticsTxId)) {
+            window.dataLayer.push({
+                event: 'purchase',
+                transaction_id: analyticsTxId,
+                plan: verifiedPlan,
+                value: verifiedAmount,
+                currency: verifiedCurrency,
+                payment_verified: true
+            });
+            sessionStorage.setItem('praetor_purchase_' + analyticsTxId, '1');
+        }
 
         function startDownload() {
             document.getElementById('downloadSection').style.display = 'none';

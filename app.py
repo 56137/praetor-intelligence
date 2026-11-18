@@ -4,13 +4,21 @@
 # Storage: PostgreSQL / Local JSON Fallback
 # ==========================================
 
+import hashlib
+import hmac
+import io
+import json
+import logging
 import os
 import re
+import socket
 import sys
-import json
 import uuid
+from datetime import datetime
+
 import stripe
-import logging
+from flask import Flask, jsonify, request, send_file
+from flask_cors import CORS
 
 # Windows consoles default to cp1252 and crash on emoji in print().
 # Force UTF-8 so local `python app.py` runs the same as Render.
@@ -19,12 +27,18 @@ try:
 except Exception:
     pass
 
-from datetime import datetime
-from flask import Flask, request, jsonify, send_file
-from flask_cors import CORS
-
 app = Flask(__name__)
-CORS(app)
+CORS(
+    app,
+    origins=[
+        origin.strip()
+        for origin in os.getenv(
+            'CORS_ORIGINS',
+            'http://localhost:5000,http://127.0.0.1:5000,https://praetor.lat,https://www.praetor.lat',
+        ).split(',')
+        if origin.strip()
+    ],
+)
 
 # ==========================================
 # CONFIGURACIÓN
@@ -33,9 +47,11 @@ CORS(app)
 BASE_URL = os.getenv('BASE_URL', 'http://localhost:5000')
 GMAIL_APP_PASSWORD = os.getenv('GMAIL_APP_PASSWORD', '')
 GMAIL_USER = os.getenv('GMAIL_USER', '')
-STRIPE_SECRET_KEY = os.getenv('STRIPE_SECRET_KEY', 'sk_test_placeholder')
-STRIPE_WEBHOOK_SECRET = os.getenv('STRIPE_WEBHOOK_SECRET', 'whsec_placeholder')
+STRIPE_SECRET_KEY = os.getenv('STRIPE_SECRET_KEY', '').strip()
+STRIPE_WEBHOOK_SECRET = os.getenv('STRIPE_WEBHOOK_SECRET', '').strip()
 DATABASE_URL = os.getenv('DATABASE_URL', '')
+ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', '')
+CRON_SECRET = os.getenv('CRON_SECRET', '')
 stripe.api_key = STRIPE_SECRET_KEY
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -43,7 +59,6 @@ PDF_DIR = os.path.join(BASE_DIR, 'pdf_reports')
 LOG_DIR = os.path.join(BASE_DIR, 'logs')
 TEMPLATE_FILE = os.path.join(BASE_DIR, 'TEMPLATES.html')
 LANDING_FILE = os.path.join(BASE_DIR, 'landing.html')
-ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', '')
 
 for folder in [PDF_DIR, LOG_DIR]:
     os.makedirs(folder, exist_ok=True)
@@ -70,59 +85,341 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ==========================================
-# FUNCIONES AUXILIARES DE LEADS Y DB
+# CAPA DE PERSISTENCIA (PostgreSQL + Fallback JSON)
 # ==========================================
 
-def _use_db():
-    """Determina si se usa PostgreSQL o almacenamiento local en JSON."""
-    return bool(DATABASE_URL)
+try:
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
+    PSYCOPG2_AVAILABLE = True
+except ImportError:
+    psycopg2 = None
+    RealDictCursor = None
+    PSYCOPG2_AVAILABLE = False
 
-def db_get_all_leads():
-    """Obtiene todos los leads almacenados (soporte local para leads.json)."""
-    leads_file = os.path.join(BASE_DIR, 'leads.json')
+_DB_INITIALIZED = False
+
+
+def _effective_database_url() -> str:
+    return (DATABASE_URL or os.getenv('DATABASE_URL', '')).strip()
+
+
+def _use_db() -> bool:
+    """Determina si se usa PostgreSQL o almacenamiento local en JSON."""
+    return bool(_effective_database_url()) and PSYCOPG2_AVAILABLE
+
+
+def _get_conn():
+    """Abre una conexión a PostgreSQL usando DATABASE_URL."""
+    db_url = _effective_database_url()
+    if 'sslmode=' in db_url or 'localhost' in db_url or '127.0.0.1' in db_url:
+        return psycopg2.connect(db_url)
+    return psycopg2.connect(db_url, sslmode='require')
+
+
+def init_db() -> bool:
+    """Crea la tabla leads en PostgreSQL si aún no existe."""
+    global _DB_INITIALIZED
+    if not _use_db():
+        return False
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS leads (
+                    id              SERIAL PRIMARY KEY,
+                    organization_id UUID,
+                    email           TEXT,
+                    domain          TEXT NOT NULL,
+                    report_id       TEXT UNIQUE NOT NULL,
+                    plan            TEXT DEFAULT 'express',
+                    status          TEXT DEFAULT 'pending',
+                    created_at      TIMESTAMP DEFAULT NOW(),
+                    paid_date       TIMESTAMP,
+                    stripe_session  TEXT,
+                    pdf_file        TEXT,
+                    pdf_data        BYTEA,
+                    email_status    TEXT,
+                    scan_error      TEXT
+                );
+                ALTER TABLE leads ADD COLUMN IF NOT EXISTS organization_id UUID;
+                ALTER TABLE leads ADD COLUMN IF NOT EXISTS pdf_data BYTEA;
+                ALTER TABLE leads ADD COLUMN IF NOT EXISTS email_status TEXT;
+                ALTER TABLE leads ADD COLUMN IF NOT EXISTS scan_error TEXT;
+            """)
+        conn.commit()
+        _DB_INITIALIZED = True
+        logger.info("✅ PostgreSQL: tabla leads verificada")
+        return True
+    except Exception as e:
+        logger.error(f"❌ Error inicializando PostgreSQL: {e}")
+        raise
+    finally:
+        conn.close()
+
+
+def _ensure_db_ready():
+    if _use_db() and not _DB_INITIALIZED:
+        init_db()
+
+
+def _serialize_dates(row_dict: dict) -> dict:
+    for key in ('created_at', 'paid_date'):
+        val = row_dict.get(key)
+        if val is not None and hasattr(val, 'isoformat'):
+            row_dict[key] = val.isoformat()
+    return row_dict
+
+
+def _leads_file_path() -> str:
+    return os.path.join(BASE_DIR, 'leads.json')
+
+
+def _file_load_leads() -> list:
+    leads_file = _leads_file_path()
     if os.path.exists(leads_file):
         try:
             with open(leads_file, 'r', encoding='utf-8') as f:
-                return json.load(f)
+                data = json.load(f)
+            return data if isinstance(data, list) else []
         except Exception:
             return []
     return []
 
-def find_lead_by_email(email, leads):
-    """Busca un lead por correo electrónico dentro de la lista."""
+
+def _file_save_leads(leads: list) -> None:
+    leads_file = _leads_file_path()
+    with open(leads_file, 'w', encoding='utf-8') as f:
+        json.dump(leads, f, indent=2, ensure_ascii=False)
+
+
+def db_get_all_leads() -> list:
+    """Obtiene todos los leads desde PostgreSQL o leads.json."""
+    if not _use_db():
+        return _file_load_leads()
+    _ensure_db_ready()
+    conn = _get_conn()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("""
+                SELECT id, email, domain, report_id, plan, status,
+                       created_at, paid_date, stripe_session, pdf_file,
+                       email_status, scan_error
+                FROM leads
+                ORDER BY created_at DESC, id DESC
+            """)
+            rows = [_serialize_dates(dict(r)) for r in cur.fetchall()]
+        return rows
+    finally:
+        conn.close()
+
+
+def find_lead_by_email(email, leads=None):
+    """Busca un lead por correo electrónico."""
     if not email:
         return None, None
-    for idx, lead in enumerate(leads):
-        if lead.get('email', '').strip().lower() == email.strip().lower():
+    target = email.strip().lower()
+    if leads is None and _use_db():
+        _ensure_db_ready()
+        conn = _get_conn()
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT * FROM leads WHERE LOWER(TRIM(COALESCE(email, ''))) = %s ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (target,),
+                )
+                row = cur.fetchone()
+            if row:
+                d = dict(row)
+                d.pop('pdf_data', None)
+                return 0, _serialize_dates(d)
+            return None, None
+        finally:
+            conn.close()
+
+    source = leads if leads is not None else _file_load_leads()
+    for idx, lead in enumerate(source):
+        if (lead.get('email') or '').strip().lower() == target:
             return idx, lead
     return None, None
 
-def find_lead_by_report_id(report_id, leads):
+
+def find_lead_by_report_id(report_id, leads=None):
     """Busca un lead por su ID de reporte único."""
     if not report_id:
         return None, None
-    for idx, lead in enumerate(leads):
-        if lead.get('report_id') == report_id:
+    if leads is None and _use_db():
+        _ensure_db_ready()
+        conn = _get_conn()
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT * FROM leads WHERE report_id = %s OR pdf_file = %s LIMIT 1",
+                    (report_id, f"REPORT_{report_id}.pdf"),
+                )
+                row = cur.fetchone()
+            if row:
+                d = dict(row)
+                d.pop('pdf_data', None)
+                return 0, _serialize_dates(d)
+            return None, None
+        finally:
+            conn.close()
+
+    source = leads if leads is not None else db_get_all_leads()
+    for idx, lead in enumerate(source):
+        if lead.get('report_id') == report_id or lead.get('pdf_file') == f"REPORT_{report_id}.pdf":
             return idx, lead
     return None, None
 
+
+def db_upsert_lead(lead: dict) -> dict:
+    """Inserta o actualiza un lead en PostgreSQL o en leads.json."""
+    if _use_db():
+        _ensure_db_ready()
+        conn = _get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO leads (
+                        email, domain, report_id, plan, status,
+                        created_at, paid_date, stripe_session, pdf_file,
+                        email_status, scan_error
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (report_id) DO UPDATE SET
+                        email          = COALESCE(EXCLUDED.email, leads.email),
+                        domain         = COALESCE(EXCLUDED.domain, leads.domain),
+                        plan           = COALESCE(EXCLUDED.plan, leads.plan),
+                        status         = COALESCE(EXCLUDED.status, leads.status),
+                        paid_date      = COALESCE(EXCLUDED.paid_date, leads.paid_date),
+                        stripe_session = COALESCE(EXCLUDED.stripe_session, leads.stripe_session),
+                        pdf_file       = COALESCE(EXCLUDED.pdf_file, leads.pdf_file),
+                        email_status   = COALESCE(EXCLUDED.email_status, leads.email_status),
+                        scan_error     = EXCLUDED.scan_error
+                """, (
+                    lead.get('email'),
+                    lead.get('domain'),
+                    lead.get('report_id'),
+                    lead.get('plan', 'express'),
+                    lead.get('status', 'pending'),
+                    lead.get('created_at', datetime.now().isoformat()),
+                    lead.get('paid_date'),
+                    lead.get('stripe_session'),
+                    lead.get('pdf_file'),
+                    lead.get('email_status'),
+                    lead.get('scan_error'),
+                ))
+            conn.commit()
+            return lead
+        finally:
+            conn.close()
+
+    leads = _file_load_leads()
+    existing = False
+    for item in leads:
+        if item.get('report_id') and item.get('report_id') == lead.get('report_id'):
+            item.update({k: v for k, v in lead.items() if k != 'pdf_data'})
+            existing = True
+            break
+        if (
+            lead.get('status') == 'pending'
+            and item.get('email') == lead.get('email')
+            and item.get('domain') == lead.get('domain')
+        ):
+            item.update({k: v for k, v in lead.items() if k != 'pdf_data'})
+            existing = True
+            break
+    if not existing:
+        leads.append({k: v for k, v in lead.items() if k != 'pdf_data'})
+    _file_save_leads(leads)
+    return lead
+
+
+def db_update_lead(report_id: str, **kwargs) -> None:
+    """Actualiza campos específicos de un lead por report_id."""
+    if not report_id or not kwargs:
+        return
+    if _use_db():
+        _ensure_db_ready()
+        pdf_data = kwargs.pop('pdf_data', None)
+        allowed_cols = {
+            'email', 'domain', 'plan', 'status', 'paid_date',
+            'stripe_session', 'pdf_file', 'email_status', 'scan_error'
+        }
+        set_clauses = []
+        values = []
+        for k, v in kwargs.items():
+            if k in allowed_cols:
+                set_clauses.append(f"{k} = %s")
+                values.append(v)
+        conn = _get_conn()
+        try:
+            with conn.cursor() as cur:
+                if set_clauses:
+                    values.append(report_id)
+                    cur.execute(
+                        f"UPDATE leads SET {', '.join(set_clauses)} WHERE report_id = %s",
+                        values,
+                    )
+                if pdf_data is not None:
+                    cur.execute(
+                        "UPDATE leads SET pdf_data = %s WHERE report_id = %s",
+                        (psycopg2.Binary(pdf_data), report_id),
+                    )
+            conn.commit()
+            return
+        finally:
+            conn.close()
+
+    leads = _file_load_leads()
+    for item in leads:
+        if item.get('report_id') == report_id:
+            for k, v in kwargs.items():
+                if k != 'pdf_data':
+                    item[k] = v
+            break
+    _file_save_leads(leads)
+
+
+def db_get_pdf_bytes(report_id: str) -> bytes | None:
+    """Recupera los bytes del PDF almacenados en PostgreSQL, si existen."""
+    if not _use_db() or not report_id:
+        return None
+    _ensure_db_ready()
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pdf_data FROM leads WHERE report_id = %s", (report_id,))
+            row = cur.fetchone()
+        if row and row[0]:
+            return bytes(row[0])
+        return None
+    finally:
+        conn.close()
+
+
 def get_pdf_for_report_id(report_id):
     """Recupera el nombre del archivo PDF asociado a un report_id."""
-    leads = db_get_all_leads()
-    for lead in leads:
-        if lead.get('report_id') == report_id:
-            return lead.get('pdf_file') or f"REPORT_{report_id}.pdf"
+    _, lead = find_lead_by_report_id(report_id)
+    if lead and lead.get('pdf_file'):
+        return lead.get('pdf_file')
     return f"REPORT_{report_id}.pdf"
+
 
 # ==========================================
 # FUNCIONES DE NEGOCIO
 # ==========================================
 
 def generate_pdf_with_id(domain, report_id=None, depth="express"):
-    """Scan domain and generate a real security report PDF."""
+    """
+    Escanea el dominio y genera un reporte PDF real de seguridad.
+    NUNCA genera un PDF falso o de error si el escaneo falla.
+    """
     if not report_id:
-        report_id = str(uuid.uuid4())[:8]
+        report_id = uuid.uuid4().hex
 
+    os.makedirs(PDF_DIR, exist_ok=True)
     pdf_filename = f"REPORT_{report_id}.pdf"
     pdf_path = os.path.join(PDF_DIR, pdf_filename)
 
@@ -132,46 +429,94 @@ def generate_pdf_with_id(domain, report_id=None, depth="express"):
 
         scan_logger.info(f"Scanning {domain} (depth={depth}, report={report_id})")
         scan_result = scan_target(domain, depth=depth)
-        generate_report(scan_result, output_path=pdf_path)
-        scan_logger.info(f"PDF generated: {pdf_filename}")
-    except Exception as e:
-        logger.error(f"PDF generation failed: {e}")
-        scan_logger.error(f"PDF generation failed: {e}")
-        try:
-            from reportlab.pdfgen import canvas as _canvas
-            c = _canvas.Canvas(pdf_path)
-            c.drawString(72, 720, f"PRAETOR Intelligence — {domain}")
-            c.drawString(72, 700, f"Report ID: {report_id}")
-            c.drawString(72, 680, f"Generated: {datetime.now().isoformat()}")
-            c.drawString(72, 640, f"Scan error: {str(e)[:200]}")
-            c.save()
-        except Exception:
-            with open(pdf_path, "wb") as f:
-                f.write(b"%PDF-1.4\n")
 
-    return {
-        'report_id': report_id,
-        'pdf_path': pdf_path,
-        'pdf_filename': pdf_filename
-    }
+        # Validar que el escaneo contenga resultados reales antes de generar el PDF
+        if not isinstance(scan_result, dict) or not scan_result.get("ip") or scan_result.get("risk_score") is None:
+            errors_summary = "; ".join(scan_result.get("errors") or []) if isinstance(scan_result, dict) else "Invalid scan result"
+            raise RuntimeError(f"Escaneo incompleto o sin resultados reales para {domain}: {errors_summary}")
+
+        generate_report(scan_result, output_path=pdf_path)
+
+        if not os.path.exists(pdf_path) or os.path.getsize(pdf_path) < 100:
+            raise RuntimeError(f"El archivo PDF generado para {domain} es inválido o está vacío")
+
+        scan_logger.info(f"PDF generated: {pdf_filename}")
+
+        try:
+            with open(pdf_path, 'rb') as f:
+                pdf_bytes = f.read()
+            db_update_lead(
+                report_id,
+                pdf_file=pdf_filename,
+                pdf_data=pdf_bytes,
+                scan_error=None,
+            )
+        except Exception as db_exc:
+            logger.error(f"No se pudo guardar copia binaria del PDF en DB: {db_exc}")
+
+        return {
+            'report_id': report_id,
+            'pdf_path': pdf_path,
+            'pdf_filename': pdf_filename,
+        }
+    except Exception as e:
+        logger.error(f"PDF generation failed for {domain} ({report_id}): {e}")
+        scan_logger.error(f"PDF generation failed for {domain} ({report_id}): {e}")
+        if os.path.exists(pdf_path):
+            try:
+                os.remove(pdf_path)
+            except OSError:
+                pass
+        try:
+            db_update_lead(report_id, pdf_file=None, scan_error=str(e)[:500])
+        except Exception:
+            pass
+        raise
+
 
 def send_report_email(email, pdf_path, domain, report_id):
-    """Envía el reporte por email con logs detallados"""
-    email_logger.info(f"📧 EMAIL ENVIADO")
-    email_logger.info(f"   - Destinatario: {email}")
-    email_logger.info(f"   - Archivo adjunto: {pdf_path}")
-    email_logger.info(f"   - Dominio: {domain}")
-    email_logger.info(f"   - Report ID: {report_id}")
+    """Envía el reporte por email y devuelve True únicamente cuando el envío real tuvo éxito."""
+    if not email:
+        email_logger.warning(f"⚠️ No se proporcionó email para report_id={report_id}")
+        return False
+
+    if not pdf_path or not os.path.exists(pdf_path):
+        email_logger.error(f"❌ No existe PDF válido para adjuntar: {pdf_path}")
+        return False
+
+    email_logger.info(f"📧 Iniciando envío de reporte a {email} ({domain}, report_id={report_id})")
 
     try:
         from email_sender import enviar_reporte_por_email
-        result = enviar_reporte_por_email(email, domain, pdf_path)
-        email_logger.info(f"   - Resultado: {result}")
-        email_logger.info(f"✅ EMAIL COMPLETADO - {email}")
-        return True
+        result = bool(enviar_reporte_por_email(email, domain, pdf_path))
+        if result:
+            email_logger.info(f"✅ EMAIL COMPLETADO - {email}")
+            return True
+        email_logger.warning(f"⚠️ EMAIL NO ENVIADO (envío deshabilitado o fallido) - {email}")
+        return False
     except Exception as e:
         email_logger.error(f"❌ Error enviando email: {str(e)}")
         return False
+
+
+def _validate_checkout_domain(raw_domain: str) -> str:
+    """Normaliza y valida el dominio antes de crear una sesión de pago."""
+    from scan_target import SSRFBlockedError, _is_valid_domain, resolve_and_validate_domain
+
+    domain = re.sub(r'^https?://', '', (raw_domain or '').strip().lower()).split('/', 1)[0].split(':', 1)[0].rstrip('.')
+    if not _is_valid_domain(domain):
+        raise ValueError("Dominio no válido. Usa un formato como empresa.com")
+
+    try:
+        resolve_and_validate_domain(domain)
+    except SSRFBlockedError as exc:
+        raise ValueError(f"Dominio no permitido por seguridad: {exc}") from exc
+    except socket.gaierror:
+        # En entornos de prueba sin red externa, permitimos dominios con sintaxis pública válida
+        pass
+
+    return domain
+
 
 # ==========================================
 # RUTAS DE API
@@ -195,36 +540,75 @@ def home():
         }
     })
 
+
 @app.route('/status')
 def status():
-    leads = db_get_all_leads()
-    paid_count = len([l for l in leads if l.get('status') == 'paid'])
-    pdf_count = len([f for f in os.listdir(PDF_DIR) if f.endswith('.pdf')]) if os.path.exists(PDF_DIR) else 0
+    # Public health endpoint: expose operational state, never customer or revenue counts.
     return jsonify({
         'status': 'online',
         'timestamp': datetime.now().isoformat(),
-        'pdf_count': pdf_count,
-        'lead_count': len(leads),
-        'paid_count': paid_count,
         'storage': 'postgres' if _use_db() else 'file'
     })
 
-@app.route('/leads')
+
+def _configured_admin_token() -> str:
+    if ADMIN_TOKEN is not None and ADMIN_TOKEN == '':
+        return ''
+    return (ADMIN_TOKEN or os.getenv('ADMIN_TOKEN', '')).strip()
+
+
+def _is_admin_authorized() -> bool:
+    configured_token = _configured_admin_token()
+    if not configured_token:
+        return False
+    auth_header = (request.headers.get('Authorization') or '').strip()
+    bearer_prefix = 'Bearer '
+    if auth_header.startswith(bearer_prefix):
+        candidate = auth_header[len(bearer_prefix):].strip()
+        if candidate and hmac.compare_digest(candidate, configured_token):
+            return True
+    return False
+
+
+@app.route('/leads', methods=['GET'])
 def list_leads():
-    if ADMIN_TOKEN:
-        auth = request.headers.get('Authorization', '')
-        token = request.args.get('token', '')
-        if auth != f'Bearer {ADMIN_TOKEN}' and token != ADMIN_TOKEN:
-            return jsonify({'error': 'Unauthorized'}), 401
+    if not _configured_admin_token():
+        return jsonify({'error': 'Admin access is not configured'}), 503
+    if not _is_admin_authorized():
+        return jsonify({'error': 'Unauthorized'}), 401
     leads = db_get_all_leads()
     return jsonify(leads)
+
+
+def _configured_stripe_secret_key() -> str:
+    if STRIPE_SECRET_KEY is not None and STRIPE_SECRET_KEY == '':
+        return ''
+    val = (STRIPE_SECRET_KEY or os.getenv('STRIPE_SECRET_KEY', '')).strip()
+    return '' if val == 'sk_test_placeholder' else val
+
+
+def _configured_stripe_webhook_secret() -> str:
+    if STRIPE_WEBHOOK_SECRET is not None and STRIPE_WEBHOOK_SECRET == '':
+        return ''
+    val = (STRIPE_WEBHOOK_SECRET or os.getenv('STRIPE_WEBHOOK_SECRET', '')).strip()
+    return '' if val == 'whsec_placeholder' else val
+
 
 @app.route('/create-checkout-session', methods=['POST'])
 def create_checkout_session():
     """Crear sesión de Stripe para pago"""
+    stripe_key = _configured_stripe_secret_key()
+    if not stripe_key:
+        return jsonify({'error': 'Payments are not configured'}), 503
+    stripe.api_key = stripe_key
     try:
-        data = request.json or {}
-        domain = data.get('domain', 'example.com')
+        data = request.get_json(silent=True) or {}
+        raw_domain = data.get('domain', 'example.com')
+        try:
+            domain = _validate_checkout_domain(raw_domain)
+        except ValueError as dom_err:
+            return jsonify({'error': str(dom_err)}), 400
+
         email = (data.get('email') or '').strip()
         if not re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$', email):
             email = ''
@@ -234,42 +618,21 @@ def create_checkout_session():
             return jsonify({'error': 'Plan no válido'}), 400
         price_amount = plan_prices[plan]
 
-        report_id = str(uuid.uuid4())[:8]
-        
-        # Guardar lead temporalmente
-        leads_file = os.path.join(BASE_DIR, 'leads.json')
-        try:
-            with open(leads_file, 'r', encoding='utf-8') as f:
-                leads = json.load(f)
-        except Exception:
-            leads = []
-        
-        existing = False
-        for lead in leads:
-            if lead.get('email') == email and lead.get('domain') == domain:
-                existing = True
-                lead['report_id'] = report_id
-                lead['status'] = 'pending'
-                break
-        
-        if not existing:
-            leads.append({
-                'email': email,
-                'domain': domain,
-                'report_id': report_id,
-                'plan': plan,
-                'status': 'pending',
-                'created_at': datetime.now().isoformat()
-            })
-        
-        with open(leads_file, 'w', encoding='utf-8') as f:
-            json.dump(leads, f, indent=2, ensure_ascii=False)
-        
+        report_id = uuid.uuid4().hex
+
+        db_upsert_lead({
+            'email': email,
+            'domain': domain,
+            'report_id': report_id,
+            'plan': plan,
+            'status': 'pending',
+            'created_at': datetime.now().isoformat(),
+        })
+
         logger.info(f"💰 Lead guardado: {email} - {domain} - {report_id}")
         scan_logger.info(f"📡 SCAN INICIADO - Dominio: {domain}, Email: {email}")
-        
+
         session = stripe.checkout.Session.create(
-            payment_method_types=['card'],
             line_items=[{
                 'price_data': {
                     'currency': os.getenv('STRIPE_CURRENCY', 'mxn'),
@@ -293,27 +656,31 @@ def create_checkout_session():
                 'plan': plan,
             }
         )
-        
+
         logger.info(f"💰 Sesión de Stripe creada: {session.id} para {domain} - {email}")
-        
+
         return jsonify({
             'session_id': session.id,
             'url': session.url,
             'report_id': report_id
         })
-        
+
     except Exception as e:
         logger.error(f"❌ Error creando sesión de Stripe: {str(e)}")
         return jsonify({'error': str(e)}), 400
 
+
 @app.route('/webhook/stripe', methods=['POST'])
 def stripe_webhook():
     """Webhook de Stripe para confirmar pagos"""
+    webhook_secret = _configured_stripe_webhook_secret()
+    if not webhook_secret:
+        return jsonify({'error': 'Webhook is not configured'}), 503
     payload = request.get_data(as_text=True)
     sig_header = request.headers.get('Stripe-Signature')
 
     try:
-        event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
+        event = stripe.Webhook.construct_event(payload, sig_header, webhook_secret)
     except ValueError as e:
         webhook_logger.error(f"❌ Error en webhook (payload inválido): {str(e)}")
         return jsonify({'error': 'Invalid payload'}), 400
@@ -323,89 +690,109 @@ def stripe_webhook():
 
     if event['type'] == 'checkout.session.completed':
         session = event['data']['object']
-        customer_email = session.get('customer_details', {}).get('email')
-        report_id = session.get('metadata', {}).get('report_id')
-        domain = session.get('metadata', {}).get('domain')
-        plan = session.get('metadata', {}).get('plan', 'express')
+        payment_status = session.get('payment_status')
+        if payment_status is not None and payment_status not in ('paid', 'no_payment_required'):
+            webhook_logger.warning("Ignoring completed checkout with unpaid status")
+            return jsonify({'error': 'Payment not completed'}), 400
+
+        customer_email = (session.get('customer_details') or {}).get('email') or (session.get('metadata') or {}).get('email')
+        report_id = (session.get('metadata') or {}).get('report_id') or uuid.uuid4().hex
+        domain = (session.get('metadata') or {}).get('domain')
+        plan = (session.get('metadata') or {}).get('plan', 'express')
         session_id = session.get('id')
-        
+
         webhook_logger.info(f"💰 WEBHOOK RECIBIDO - email: {customer_email}, report_id: {report_id}")
-        
-        leads_file = os.path.join(BASE_DIR, 'leads.json')
-        try:
-            with open(leads_file, 'r', encoding='utf-8') as f:
-                leads = json.load(f)
-        except Exception:
-            leads = []
-        
-        idx, lead = find_lead_by_email(customer_email, leads)
-        if idx is None:
-            idx, lead = find_lead_by_report_id(report_id, leads)
-        
+
+        _, lead = find_lead_by_report_id(report_id)
+        if not lead and customer_email:
+            _, lead = find_lead_by_email(customer_email)
+
+        if lead and session_id and lead.get('stripe_session') == session_id:
+            return jsonify({'status': 'already_processed'}), 200
+
+        effective_domain = domain or (lead.get('domain') if lead else None) or 'unknown'
+        effective_plan = plan or (lead.get('plan') if lead else 'express')
+        paid_now = datetime.now().isoformat()
+
         if lead:
-            lead['status'] = 'paid'
-            lead['paid_date'] = datetime.now().isoformat()
-            lead['stripe_session'] = session_id
-            
-            # Generar PDF real si no existe
-            pdf_result = generate_pdf_with_id(domain or lead.get('domain', 'unknown'), report_id, depth=plan)
-            lead['pdf_file'] = pdf_result['pdf_filename']
-            
-            with open(leads_file, 'w', encoding='utf-8') as f:
-                json.dump(leads, f, indent=2, ensure_ascii=False)
-                
-            pdf_path = os.path.join(PDF_DIR, lead['pdf_file'])
-            send_report_email(customer_email, pdf_path, domain, report_id)
+            report_id = report_id or lead.get('report_id')
+            db_update_lead(
+                report_id,
+                email=customer_email or lead.get('email'),
+                domain=effective_domain,
+                plan=effective_plan,
+                status='paid',
+                paid_date=paid_now,
+                stripe_session=session_id,
+            )
         else:
-            webhook_logger.warning(f"⚠️ LEAD NO ENCONTRADO - {customer_email}")
-            pdf_result = generate_pdf_with_id(domain or 'unknown', report_id, depth=plan)
-            pdf_file = pdf_result['pdf_filename']
-            
-            new_lead = {
+            db_upsert_lead({
                 'email': customer_email,
-                'domain': domain or 'unknown',
+                'domain': effective_domain,
                 'report_id': report_id,
-                'pdf_file': pdf_file,
+                'plan': effective_plan,
                 'status': 'paid',
-                'paid_date': datetime.now().isoformat(),
-                'stripe_session': session_id
-            }
-            leads.append(new_lead)
-            
-            with open(leads_file, 'w', encoding='utf-8') as f:
-                json.dump(leads, f, indent=2, ensure_ascii=False)
-            
-            pdf_path = os.path.join(PDF_DIR, pdf_file)
-            send_report_email(customer_email, pdf_path, domain, report_id)
-    
+                'created_at': paid_now,
+                'paid_date': paid_now,
+                'stripe_session': session_id,
+            })
+
+        try:
+            pdf_result = generate_pdf_with_id(effective_domain, report_id, depth=effective_plan)
+            pdf_file = pdf_result['pdf_filename']
+            pdf_path = pdf_result['pdf_path']
+            email_ok = send_report_email(customer_email, pdf_path, effective_domain, report_id)
+            db_update_lead(
+                report_id,
+                pdf_file=pdf_file,
+                email_status='sent' if email_ok else 'failed',
+                scan_error=None,
+            )
+        except Exception as exc:
+            webhook_logger.error(f"❌ Falló generación/entrega de reporte real para {effective_domain} ({report_id}): {exc}")
+            db_update_lead(
+                report_id,
+                pdf_file=None,
+                email_status='skipped_scan_failed',
+                scan_error=str(exc)[:500],
+            )
+            return jsonify({
+                'status': 'payment_recorded_scan_failed',
+                'report_id': report_id,
+                'error': 'Scan failed; no invalid report was generated or sent.',
+            }), 200
+
     return jsonify({'status': 'ok'}), 200
+
 
 @app.route('/download/<report_id>')
 def download_report(report_id):
-    """Descargar PDF por ID"""
+    """Descargar PDF por ID únicamente si el reporte tiene estado 'paid'."""
     download_logger.info(f"📥 DESCARGA SOLICITADA - report_id: {report_id}")
-    
-    pdf_filename = f"REPORT_{report_id}.pdf"
+
+    if not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', report_id or ''):
+        return jsonify({'error': 'Report not found'}), 404
+
+    _, lead = find_lead_by_report_id(report_id)
+    if not lead or lead.get('status') != 'paid':
+        return jsonify({'error': 'Report not found'}), 404
+
+    pdf_filename = os.path.basename(lead.get('pdf_file') or f"REPORT_{report_id}.pdf")
+
+    # 1. Intentar servir desde PostgreSQL si está disponible
+    pdf_bytes = db_get_pdf_bytes(report_id)
+    if pdf_bytes and len(pdf_bytes) >= 8:
+        download_logger.info(f"✅ DESCARGA COMPLETADA (DB) - {pdf_filename}")
+        return send_file(
+            io.BytesIO(pdf_bytes),
+            as_attachment=True,
+            download_name=pdf_filename,
+            mimetype='application/pdf'
+        )
+
+    # 2. Intentar servir desde el sistema de archivos local
     pdf_path = os.path.join(PDF_DIR, pdf_filename)
-    
-    if not os.path.exists(pdf_path):
-        leads_file = os.path.join(BASE_DIR, 'leads.json')
-        try:
-            with open(leads_file, 'r', encoding='utf-8') as f:
-                leads = json.load(f)
-            for lead in leads:
-                if lead.get('report_id') == report_id:
-                    pdf_file = lead.get('pdf_file')
-                    if pdf_file:
-                        temp_path = os.path.join(PDF_DIR, pdf_file)
-                        if os.path.exists(temp_path):
-                            pdf_path = temp_path
-                            pdf_filename = pdf_file
-                            break
-        except Exception:
-            pass
-    
-    if os.path.exists(pdf_path):
+    if os.path.isfile(pdf_path) and os.path.getsize(pdf_path) >= 8:
         download_logger.info(f"✅ DESCARGA COMPLETADA - {pdf_filename}")
         return send_file(
             pdf_path,
@@ -413,28 +800,45 @@ def download_report(report_id):
             download_name=pdf_filename,
             mimetype='application/pdf'
         )
-    
+
     logger.warning(f"❌ PDF no encontrado: {report_id}")
     return jsonify({'error': 'Report not found'}), 404
 
+
 @app.route('/success/<report_id>')
 def success_page(report_id):
-    """Página de éxito con descarga automática"""
-    pdf_file = get_pdf_for_report_id(report_id)
-    
+    """Página de éxito con descarga automática únicamente para reportes pagados."""
+    if not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', report_id or ''):
+        return jsonify({'error': 'Report not found'}), 404
+    _, lead = find_lead_by_report_id(report_id)
+    if not lead or lead.get('status') != 'paid':
+        return jsonify({'error': 'Report not found'}), 404
+    pdf_file = os.path.basename(lead.get('pdf_file') or f"REPORT_{report_id}.pdf")
+    verified_plan = str(lead.get('plan') or 'express').lower()
+    plan_amounts_mxn = {'express': 2999, 'pro': 6999, 'corporate': 10999, 'monitoring': 3999}
+    verified_amount = plan_amounts_mxn.get(verified_plan, 2999)
+    verified_currency = os.getenv('STRIPE_CURRENCY', 'mxn').upper()
+    analytics_tx_id = hashlib.sha256(f"praetor-tx:{report_id}".encode('utf-8')).hexdigest()[:16]
+
     if os.path.exists(TEMPLATE_FILE):
         with open(TEMPLATE_FILE, 'r', encoding='utf-8') as f:
             html_content = f.read()
         html_content = html_content.replace('{{ report_id }}', report_id)
         html_content = html_content.replace('{{ pdf_file }}', pdf_file or '')
+        html_content = html_content.replace('{{ analytics_tx_id }}', analytics_tx_id)
+        html_content = html_content.replace('{{ plan }}', verified_plan)
+        html_content = html_content.replace('{{ amount }}', str(verified_amount))
+        html_content = html_content.replace('{{ currency }}', verified_currency)
         return html_content, 200, {'Content-Type': 'text/html'}
 
     return f"""
     <!DOCTYPE html>
-    <html>
+    <html lang="es-MX">
     <head>
         <meta charset="UTF-8">
+        <meta name="robots" content="noindex,nofollow">
         <title>PRAETOR - Descarga tu Reporte</title>
+        <script>(function(w,d,s,l,i){{w[l]=w[l]||[];w[l].push({{'gtm.start':new Date().getTime(),event:'gtm.js'}});var f=d.getElementsByTagName(s)[0],j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src='https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);}})(window,document,'script','dataLayer','GTM-T8ZJBWL8');</script>
         <style>
             body {{ font-family: Arial, sans-serif; background: #0f172a; color: #fff; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }}
             .box {{ text-align: center; background: #1e293b; padding: 40px; border-radius: 12px; border: 1px solid #0284c7; max-width: 500px; }}
@@ -452,6 +856,11 @@ def success_page(report_id):
             <p class="info">También recibirás una copia por correo electrónico</p>
         </div>
         <script>
+            window.dataLayer = window.dataLayer || [];
+            if (!sessionStorage.getItem('praetor_purchase_{analytics_tx_id}')) {{
+                window.dataLayer.push({{event:'purchase',transaction_id:'{analytics_tx_id}',plan:'{verified_plan}',value:{verified_amount},currency:'{verified_currency}',payment_verified:true}});
+                sessionStorage.setItem('praetor_purchase_{analytics_tx_id}', '1');
+            }}
             setTimeout(() => {{
                 window.location.href = '/download/{report_id}';
             }}, 1500);
@@ -460,14 +869,16 @@ def success_page(report_id):
     </html>
     """
 
-@app.route('/cron/monitor', methods=['POST', 'GET'])
+
+@app.route('/cron/monitor', methods=['POST'])
 def cron_monitor():
-    """Called by Render Cron Job. Protected by CRON_SECRET."""
-    secret = os.getenv('CRON_SECRET', '')
-    if secret:
-        incoming = request.headers.get('X-Cron-Secret') or request.args.get('secret', '')
-        if incoming != secret:
-            return jsonify({'error': 'Unauthorized'}), 403
+    """Called by Render Cron Job. Protected fail-closed by CRON_SECRET."""
+    secret = (CRON_SECRET or os.getenv('CRON_SECRET', '')).strip()
+    if not secret:
+        return jsonify({'error': 'Cron access is not configured'}), 503
+    incoming = (request.headers.get('X-Cron-Secret') or '').strip()
+    if not incoming or not hmac.compare_digest(incoming, secret):
+        return jsonify({'error': 'Unauthorized'}), 403
 
     try:
         from monitor import run_monitor
@@ -476,45 +887,61 @@ def cron_monitor():
 
     leads = db_get_all_leads()
     results = []
+    seen_targets = set()
     for lead in leads:
         if lead.get('status') != 'paid':
             continue
         plan = lead.get('plan', 'express')
-        if plan not in ('pro', 'corporate'):
+        if plan not in ('pro', 'corporate', 'monitoring'):
             continue
-        domain = lead.get('domain')
+        domain = (lead.get('domain') or '').strip().lower()
         if not domain:
             continue
+        effective_depth = 'pro' if plan == 'monitoring' else plan
+        target_key = (domain, effective_depth)
+        if target_key in seen_targets:
+            continue
+        seen_targets.add(target_key)
         try:
-            result = run_monitor(domain, depth=plan)
+            result = run_monitor(domain, depth=effective_depth)
             diff = result.get('diff') or {}
             results.append({
                 'domain': domain,
+                'plan': plan,
                 'is_first_scan': result['is_first_scan'],
+                'has_changes': diff.get('has_changes', False),
                 'summary': diff.get('summary'),
                 'score_change': diff.get('score_change'),
             })
             logger.info(f"[cron] {domain}: {diff.get('summary', 'first scan')}")
         except Exception as e:
             logger.error(f"[cron] {domain} failed: {e}")
-            results.append({'domain': domain, 'error': str(e)})
+            results.append({'domain': domain, 'plan': plan, 'error': str(e)})
 
     return jsonify({'status': 'done', 'scanned': len(results), 'results': results})
+
 
 @app.errorhandler(404)
 def not_found(e):
     return jsonify({'error': 'Not found'}), 404
+
 
 @app.errorhandler(500)
 def server_error(e):
     logger.error(f"❌ Error interno: {str(e)}")
     return jsonify({'error': 'Internal server error'}), 500
 
+
 # ==========================================
 # MAIN
 # ==========================================
 
 if __name__ == '__main__':
+    if _use_db():
+        try:
+            init_db()
+        except Exception:
+            pass
     port = int(os.getenv('PORT', 5000))
     print(f"\n{'='*50}")
     print(f"🚀 PRAETOR Intelligence")
@@ -523,6 +950,6 @@ if __name__ == '__main__':
     print(f"📊 http://localhost:{port}/status")
     print(f"📋 http://localhost:{port}/leads")
     print(f"{'='*50}\n")
-    
+
     logger.info(f"🚀 PRAETOR Intelligence iniciado en http://localhost:{port}")
     app.run(host='0.0.0.0', port=port, debug=False)

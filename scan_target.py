@@ -1,10 +1,12 @@
 import argparse
+import ipaddress
 import json
 import re
 import socket
 import ssl
 import sys
 from datetime import datetime, timezone, timedelta
+from urllib.parse import urljoin, urlparse
 
 import dns.exception
 import dns.resolver
@@ -171,11 +173,91 @@ OBSOLETE_TECHS = {
 }
 
 
+class SSRFBlockedError(ValueError):
+    """Raised when a target domain or redirect resolves to a non-public IP or reserved host."""
+
+
+_RESERVED_TLDS = {"localhost", "local", "internal", "lan", "arpa", "invalid", "test", "onion"}
+
+
 def _is_valid_domain(domain: str) -> bool:
+    if not domain or not isinstance(domain, str):
+        return False
+    domain = domain.strip().lower().rstrip(".")
     if len(domain) > 253:
         return False
+    try:
+        ipaddress.ip_address(domain)
+        return False
+    except ValueError:
+        pass
     pattern = r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[A-Za-z]{2,}$"
-    return re.match(pattern, domain) is not None
+    if re.match(pattern, domain) is None:
+        return False
+    tld = domain.rsplit(".", 1)[-1].lower()
+    if tld in _RESERVED_TLDS:
+        return False
+    return True
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return bool(
+        ip_obj.is_global
+        and not (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        )
+    )
+
+
+def resolve_and_validate_domain(domain: str) -> list[str]:
+    """
+    Validate domain syntax and verify that every DNS-resolved IP address is public/global.
+    Raises SSRFBlockedError if the domain is invalid, reserved, or resolves to any non-public IP.
+    Raises socket.gaierror if DNS resolution fails.
+    """
+    clean_domain = (domain or "").strip().lower().rstrip(".")
+    if not _is_valid_domain(clean_domain):
+        raise SSRFBlockedError(f"Invalid or reserved domain blocked: {domain}")
+
+    ips: list[str] = []
+    try:
+        infos = socket.getaddrinfo(clean_domain, None)
+        for entry in infos:
+            sockaddr = entry[4]
+            if sockaddr and sockaddr[0]:
+                ip_candidate = sockaddr[0].split("%", 1)[0]
+                if ip_candidate not in ips:
+                    ips.append(ip_candidate)
+    except socket.gaierror:
+        # Fall back to gethostbyname in case unit tests only patched gethostbyname
+        fallback_ip = socket.gethostbyname(clean_domain)
+        if fallback_ip:
+            ips.append(fallback_ip)
+
+    if not ips:
+        fallback_ip = socket.gethostbyname(clean_domain)
+        if fallback_ip:
+            ips.append(fallback_ip)
+
+    if not ips:
+        raise socket.gaierror(f"No IP addresses resolved for {clean_domain}")
+
+    for ip_str in ips:
+        if not _is_public_ip(ip_str):
+            raise SSRFBlockedError(
+                f"SSRF protection: {clean_domain} resolves to non-public IP {ip_str}"
+            )
+
+    return ips
 
 
 def _normalize_whois_value(value):
@@ -225,6 +307,7 @@ def query_ssl(domain: str, timeout: float = 5.0) -> dict:
         "error": None
     }
     try:
+        resolve_and_validate_domain(domain)
         context = ssl.create_default_context()
         with socket.create_connection((domain, 443), timeout=timeout) as sock:
             with context.wrap_socket(sock, server_hostname=domain) as ssock:
@@ -239,12 +322,25 @@ def query_ssl(domain: str, timeout: float = 5.0) -> dict:
                 result["not_after"] = cert.get("notAfter")
                 san = cert.get("subjectAltName", [])
                 result["subject_alt_names"] = [value for _, value in san]
+    except SSRFBlockedError:
+        raise
     except Exception as exc:
         result["error"] = str(exc)
     return result
 
 
-def fetch_http_info(domain: str, timeout: float = 5.0) -> dict:
+def _validate_http_target_url(target_url: str) -> None:
+    """Validate that a target or redirect URL uses http/https and resolves only to public IPs."""
+    parsed = urlparse(target_url)
+    if parsed.scheme not in ("http", "https"):
+        raise SSRFBlockedError(f"Unsupported URL scheme blocked: {parsed.scheme}")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise SSRFBlockedError("Missing hostname in URL")
+    resolve_and_validate_domain(host)
+
+
+def fetch_http_info(domain: str, timeout: float = 5.0, max_redirects: int = 5) -> dict:
     info = {
         "url": None,
         "status_code": None,
@@ -254,14 +350,44 @@ def fetch_http_info(domain: str, timeout: float = 5.0) -> dict:
         "content_type": None,
         "title": None,
         "html": None,
+        "redirect_chain": [],
         "error": None
     }
+    resolve_and_validate_domain(domain)
     headers = {"User-Agent": "PRAETOR-Scanner/1.0"}
+    last_error = None
+    all_redirects = []
     for scheme in ["https", "http"]:
         try:
-            url = f"{scheme}://{domain}"
-            response = requests.get(url, headers=headers, timeout=timeout, allow_redirects=True, verify=False)
-            info["url"] = response.url
+            current_url = f"{scheme}://{domain}"
+            response = None
+            for _hop in range(max_redirects + 1):
+                _validate_http_target_url(current_url)
+                response = requests.get(
+                    current_url,
+                    headers=headers,
+                    timeout=timeout,
+                    allow_redirects=False,
+                    verify=False,
+                )
+                if response.status_code in (301, 302, 303, 307, 308):
+                    location = response.headers.get("Location")
+                    all_redirects.append({"url": current_url, "status_code": response.status_code, "location": location})
+                    if not location:
+                        break
+                    current_url = urljoin(current_url, location)
+                    continue
+                break
+            else:
+                info["redirect_chain"] = all_redirects
+                info["error"] = "Too many HTTP redirects."
+                return info
+
+            if response is None:
+                continue
+
+            info["redirect_chain"] = all_redirects
+            info["url"] = response.url or current_url
             info["status_code"] = response.status_code
             info["headers"] = {k: v for k, v in response.headers.items()}
             info["server"] = response.headers.get("Server")
@@ -273,9 +399,13 @@ def fetch_http_info(domain: str, timeout: float = 5.0) -> dict:
             if title_match:
                 info["title"] = title_match.group(1).strip()
             return info
-        except requests.RequestException:
+        except SSRFBlockedError:
+            raise
+        except requests.RequestException as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
             continue
-    info["error"] = "Unable to retrieve HTTP page."
+    info["redirect_chain"] = all_redirects
+    info["error"] = f"Unable to retrieve HTTP page ({last_error})." if last_error else "Unable to retrieve HTTP page."
     return info
 
 
@@ -440,7 +570,8 @@ def enumerate_subdomains(domain: str, resolver: dns.resolver.Resolver) -> list:
             answers = resolver.resolve(subdomain, "A")
             for answer in answers:
                 ip_address = answer.to_text()
-                found.append({"subdomain": subdomain, "ip": ip_address})
+                if _is_public_ip(ip_address):
+                    found.append({"subdomain": subdomain, "ip": ip_address})
         except dns.exception.DNSException:
             continue
     if wildcard and found:
@@ -456,6 +587,10 @@ def scan_target(domain: str, resolver_timeout: float = 3.0, fast_mode: bool = Tr
       "pro"       — express + CT subdomain enumeration + CVE lookup
       "corporate" — pro + WHOIS + subdomain DNS brute-force
     """
+    domain = (domain or "").strip().lower().rstrip(".")
+    if not _is_valid_domain(domain):
+        raise SSRFBlockedError(f"Invalid or reserved domain blocked: {domain}")
+
     resolver = dns.resolver.Resolver()
     resolver.timeout = resolver_timeout
     resolver.lifetime = resolver_timeout * 2
@@ -482,8 +617,10 @@ def scan_target(domain: str, resolver_timeout: float = 3.0, fast_mode: bool = Tr
     }
 
     try:
-        ip = socket.gethostbyname(domain)
-        report["ip"] = ip
+        ips = resolve_and_validate_domain(domain)
+        report["ip"] = ips[0]
+    except SSRFBlockedError:
+        raise
     except socket.gaierror as e:
         report["errors"].append(f"DNS resolution error: {e}")
         return report
@@ -498,23 +635,31 @@ def scan_target(domain: str, resolver_timeout: float = 3.0, fast_mode: bool = Tr
     try:
         txt_records = resolver.resolve(domain, "TXT")
         for txt in txt_records:
-            text = txt.to_text().strip('"')
+            text = "".join(s.decode("utf-8", errors="replace") for s in txt.strings) if hasattr(txt, "strings") else txt.to_text().strip('"')
             report["txt"].append(text)
             if "v=spf1" in text.lower() and report["spf"] is None:
                 report["spf"] = text
         if report["spf"] is None:
             report["errors"].append("No SPF record found")
+    except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+        # NODATA / NXDOMAIN means the domain has no TXT/SPF record, not a DNS failure.
+        report["errors"].append("No SPF record found")
     except dns.exception.DNSException as e:
-        report["errors"].append(f"TXT lookup error: {e}")
+        report["errors"].append(f"TXT lookup failed (DNS resolution error): {e}")
 
     try:
         dmarc_domain = f"_dmarc.{domain}"
         dmarc_records = resolver.resolve(dmarc_domain, "TXT")
         for txt in dmarc_records:
-            text = txt.to_text().strip('"')
-            report["dmarc"] = text
-    except dns.exception.DNSException:
+            text = "".join(s.decode("utf-8", errors="replace") for s in txt.strings) if hasattr(txt, "strings") else txt.to_text().strip('"')
+            if "v=dmarc1" in text.lower() and report["dmarc"] is None:
+                report["dmarc"] = text
+        if report["dmarc"] is None:
+            report["errors"].append("No DMARC record found")
+    except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
         report["errors"].append("No DMARC record found")
+    except dns.exception.DNSException as e:
+        report["errors"].append(f"DMARC lookup failed (DNS resolution error): {e}")
 
     # WHOIS: express skips it (slow), corporate always fetches it
     if depth == "corporate" or not fast_mode:

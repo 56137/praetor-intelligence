@@ -33,9 +33,25 @@ def patch_landing(path: Path) -> bool:
     text = path.read_text(encoding='utf-8', errors='ignore')
     original = text
 
-    # Inject GTM once only. Head script is immediately after <head>; noscript
-    # fallback is immediately after <body>, matching Google's placement guidance.
-    if f'googletagmanager.com/gtm.js?id={GTM_ID}' not in text:
+    # Deduplicate any previously repeated GTM head blocks and inject GTM once only.
+    gtm_head_pattern = re.compile(
+        r'<!-- Google Tag Manager -->\s*<script>.*?</script>\s*<!-- End Google Tag Manager -->',
+        re.DOTALL | re.IGNORECASE,
+    )
+    head_matches = gtm_head_pattern.findall(text)
+    if len(head_matches) > 1:
+        first_seen = False
+
+        def _keep_first(match):
+            nonlocal first_seen
+            if not first_seen:
+                first_seen = True
+                return match.group(0)
+            return ''
+
+        text = gtm_head_pattern.sub(_keep_first, text)
+
+    if f"'{GTM_ID}'" not in text and 'googletagmanager.com/gtm.js' not in text:
         text = re.sub(r'<head>\s*', '<head>\n' + GTM_HEAD + '\n', text, count=1, flags=re.IGNORECASE)
     if f'googletagmanager.com/ns.html?id={GTM_ID}' not in text:
         text = re.sub(r'<body>\s*', '<body>\n' + GTM_BODY + '\n', text, count=1, flags=re.IGNORECASE)
@@ -71,20 +87,24 @@ def patch_landing(path: Path) -> bool:
 
     # Keep the four visible cards authoritative even if an older runtime patch changed them.
     text = re.sub(
-        r'(<h3>Express</h3>\s*<div class="price">)\$[\d,]+',
-        r'\1$2,999', text, count=1,
+        r'(<h3>Express</h3>\s*<div class="price">)(?:MXN\s*)?\$[\d,]+',
+        lambda m: m.group(1) + ('MXN $2,999' if 'MXN' in m.group(0) else '$2,999'),
+        text, count=1,
     )
     text = re.sub(
-        r'(<h3>Pro</h3>\s*<div class="price">)\$[\d,]+',
-        r'\1$6,999', text, count=1,
+        r'(<h3>Pro</h3>\s*<div class="price">)(?:MXN\s*)?\$[\d,]+',
+        lambda m: m.group(1) + ('MXN $6,999' if 'MXN' in m.group(0) else '$6,999'),
+        text, count=1,
     )
     text = re.sub(
-        r'(<h3>Corporate</h3>\s*<div class="price">)(?:\$[\d,]+|A medida)',
-        r'\1$10,999', text, count=1,
+        r'(<h3>Corporate</h3>\s*<div class="price">)(?:(?:MXN\s*)?\$[\d,]+|A medida)',
+        lambda m: m.group(1) + ('MXN $10,999' if 'MXN' in m.group(0) else '$10,999'),
+        text, count=1,
     )
     text = re.sub(
-        r'(<h3>Vigilancia</h3>\s*<div class="price">)\$[\d,]+',
-        r'\1$3,999', text, count=1,
+        r'(<h3>(?:Vigilancia|Monitoring)</h3>\s*<div class="price">)(?:MXN\s*)?\$[\d,]+',
+        lambda m: m.group(1) + ('MXN $3,999' if 'MXN' in m.group(0) else '$3,999'),
+        text, count=1,
     )
 
     if text != original:
@@ -131,8 +151,9 @@ def patch_backend(path: Path) -> bool:
     return False
 
 
-changed = False
-for rel in ('landing.html', 'en/index.html'):
-    changed |= patch_landing(ROOT / rel)
-changed |= patch_backend(ROOT / 'app.py')
-print('PRAETOR pricing patch:', 'CHANGED' if changed else 'already synchronized')
+if __name__ == '__main__':
+    changed = False
+    for rel in ('landing.html', 'en/index.html'):
+        changed |= patch_landing(ROOT / rel)
+    changed |= patch_backend(ROOT / 'app.py')
+    print('PRAETOR pricing patch:', 'CHANGED' if changed else 'already synchronized')

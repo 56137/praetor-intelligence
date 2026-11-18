@@ -1,6 +1,6 @@
 """
 monitor.py — PRAETOR Intelligence
-Re-scan a domain and diff against the previous scan stored in leads.json.
+Re-scan a domain and diff against the previous scan stored in PostgreSQL or scan_history.json.
 
 Usage (Render Cron Job or CLI):
     python monitor.py --domain example.com [--depth pro]
@@ -14,51 +14,123 @@ from datetime import datetime, timezone
 
 from scan_target import scan_target, _is_valid_domain
 
-LEADS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leads.json")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SCAN_HISTORY_FILE = os.path.join(BASE_DIR, "scan_history.json")
+LEADS_FILE = os.path.join(BASE_DIR, "leads.json")
+
+try:
+    import psycopg2
+    from psycopg2.extras import Json
+    PSYCOPG2_AVAILABLE = True
+except ImportError:
+    PSYCOPG2_AVAILABLE = False
+
+
+def _use_db() -> bool:
+    return bool(os.getenv("DATABASE_URL", "").strip()) and PSYCOPG2_AVAILABLE
+
+
+def _get_conn():
+    db_url = os.getenv("DATABASE_URL", "").strip()
+    if "sslmode=" in db_url:
+        return psycopg2.connect(db_url)
+    return psycopg2.connect(db_url, sslmode="require")
+
+
+def _ensure_history_table(conn) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS scan_history (
+                id SERIAL PRIMARY KEY,
+                domain TEXT NOT NULL,
+                scanned_at TIMESTAMP DEFAULT NOW(),
+                scan_data JSONB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_scan_history_domain_scanned_at
+                ON scan_history (domain, scanned_at DESC);
+            """
+        )
+    conn.commit()
 
 
 # ── Storage helpers ─────────────────────────────────────────────────────────
 
-def _load_leads() -> dict:
-    if not os.path.exists(LEADS_FILE):
-        return {}
-    try:
-        with open(LEADS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+def _load_history_file() -> dict:
+    for path in (SCAN_HISTORY_FILE, LEADS_FILE):
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                continue
+    return {}
 
 
-def _save_leads(leads: dict) -> None:
-    with open(LEADS_FILE, "w", encoding="utf-8") as f:
-        json.dump(leads, f, ensure_ascii=False, indent=2)
+def _save_history_file(history: dict) -> None:
+    with open(SCAN_HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(history, f, ensure_ascii=False, indent=2)
 
 
 def get_previous_scan(domain: str) -> dict | None:
     """Return the most recent stored scan for domain, or None."""
-    leads = _load_leads()
-    entry = leads.get(domain)
+    if _use_db():
+        try:
+            conn = _get_conn()
+            try:
+                _ensure_history_table(conn)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT scan_data FROM scan_history WHERE domain = %s ORDER BY scanned_at DESC, id DESC LIMIT 1",
+                        (domain,),
+                    )
+                    row = cur.fetchone()
+                    if row and row[0]:
+                        return row[0] if isinstance(row[0], dict) else json.loads(row[0])
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    history = _load_history_file()
+    entry = history.get(domain)
     if not entry:
         return None
-    # Support both direct scan dict and {"scans": [...]} history list
-    if "scans" in entry:
+    if isinstance(entry, dict) and "scans" in entry:
         return entry["scans"][-1] if entry["scans"] else None
-    return entry if entry.get("scanned_at") else None
+    return entry if isinstance(entry, dict) and entry.get("scanned_at") else None
 
 
 def store_scan(domain: str, scan: dict) -> None:
-    """Append scan to the domain's history in leads.json."""
-    leads = _load_leads()
-    if domain not in leads:
-        leads[domain] = {"scans": []}
-    elif "scans" not in leads[domain]:
-        # Migrate flat entry to history list
-        previous = {k: v for k, v in leads[domain].items()}
-        leads[domain] = {"scans": [previous] if previous.get("scanned_at") else []}
-    leads[domain]["scans"].append(scan)
-    # Keep only the last 10 scans per domain
-    leads[domain]["scans"] = leads[domain]["scans"][-10:]
-    _save_leads(leads)
+    """Append scan to the domain's history in PostgreSQL or scan_history.json."""
+    if _use_db():
+        try:
+            conn = _get_conn()
+            try:
+                _ensure_history_table(conn)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO scan_history (domain, scan_data) VALUES (%s, %s)",
+                        (domain, Json(scan)),
+                    )
+                conn.commit()
+                return
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    history = _load_history_file()
+    if domain not in history or not isinstance(history[domain], dict):
+        history[domain] = {"scans": []}
+    elif "scans" not in history[domain]:
+        previous = {k: v for k, v in history[domain].items()}
+        history[domain] = {"scans": [previous] if previous.get("scanned_at") else []}
+    history[domain]["scans"].append(scan)
+    history[domain]["scans"] = history[domain]["scans"][-10:]
+    _save_history_file(history)
 
 
 # ── Diff logic ───────────────────────────────────────────────────────────────
@@ -97,6 +169,13 @@ def diff_scans(previous: dict, current: dict) -> dict:
     elif prev_ssl_ok and not curr_ssl_ok:
         degraded.append("SSL certificate")
 
+    prev_http_ok = not bool((previous.get("http") or {}).get("error"))
+    curr_http_ok = not bool((current.get("http") or {}).get("error"))
+    if not prev_http_ok and curr_http_ok:
+        resolved.append("HTTP availability")
+    elif prev_http_ok and not curr_http_ok:
+        degraded.append("HTTP availability")
+
     prev_score = previous.get("risk_score") or 0
     curr_score = current.get("risk_score") or 0
     score_change = curr_score - prev_score
@@ -122,11 +201,14 @@ def diff_scans(previous: dict, current: dict) -> dict:
     else:
         summary = "No significant change in risk score."
 
+    has_changes = bool(resolved or degraded or new_findings or score_change != 0)
+
     return {
         "resolved": resolved,
         "degraded": degraded,
         "new": new_findings,
         "score_change": score_change,
+        "has_changes": has_changes,
         "previous_score": prev_score,
         "current_score": curr_score,
         "previous_scan_at": previous.get("scanned_at"),
