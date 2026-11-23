@@ -340,6 +340,78 @@ def _validate_http_target_url(target_url: str) -> None:
     resolve_and_validate_domain(host)
 
 
+def format_ssl_error_executive(raw_error: str) -> tuple[str, str]:
+    """Translate raw Python/OpenSSL exceptions into executive Spanish while keeping clean evidence."""
+    raw = (raw_error or "").strip()
+    # Strip internal CPython source location suffixes like "(_ssl.c:1006)"
+    clean_evidence = re.sub(r"\s*\(_ssl\.c:\d+\)", "", raw).strip()
+    lower = clean_evidence.lower()
+
+    if "handshake" in lower or "sslv3_alert" in lower or "tlsv1_alert" in lower:
+        summary = (
+            "El servidor en el puerto 443 rechazó la negociación segura SSL/TLS "
+            "(fallo de handshake TLS). Esto impide conexiones HTTPS directas hacia este nombre de host."
+        )
+    elif "timed out" in lower or "timeout" in lower:
+        summary = "Tiempo de espera agotado al intentar establecer la conexión SSL/TLS en el puerto 443."
+    elif "refused" in lower:
+        summary = "El puerto 443 rechazó la conexión entrante (servicio HTTPS no disponible en este host)."
+    elif "expired" in lower or "certificate_verify_failed" in lower or "hostname mismatch" in lower:
+        summary = "El certificado SSL/TLS presentado no superó la verificación de vigencia, cadena de confianza o nombre de host."
+    else:
+        summary = "No fue posible completar la negociación SSL/TLS en el puerto 443."
+
+    return summary, clean_evidence
+
+
+def _detect_mx_provider(mx_list: list) -> dict | None:
+    """Identify the email provider from MX hostnames without guessing unverified records."""
+    exchanges = [
+        (r.get("exchange") or "").strip().lower()
+        for r in (mx_list or [])
+        if isinstance(r, dict) and r.get("exchange")
+    ]
+    if not exchanges:
+        return None
+
+    joined = " ".join(exchanges)
+    if "google.com" in joined or "googlemail.com" in joined:
+        return {
+            "name": "Google Workspace",
+            "action": "Publique un registro TXT SPF en su DNS autorizando a Google Workspace (p. ej. include:_spf.google.com) según su consola de administración.",
+        }
+    if "outlook.com" in joined or "protection.outlook.com" in joined:
+        return {
+            "name": "Microsoft 365",
+            "action": "Publique un registro TXT SPF en su DNS autorizando a Microsoft 365 (include:spf.protection.outlook.com) y valide sus remitentes.",
+        }
+    if "carrierzone.com" in joined:
+        return {
+            "name": "CarrierZone",
+            "action": f"Se detectaron servidores MX en CarrierZone ({', '.join(exchanges[:2])}). Solicite a su proveedor CarrierZone el parámetro include exacto de su clúster para publicarlo en el registro TXT SPF.",
+        }
+    if "alestra.net.mx" in joined:
+        return {
+            "name": "Alestra",
+            "action": f"Se detectaron servidores MX en Alestra ({', '.join(exchanges[:2])}). Solicite a Alestra las direcciones IP o el registro include autorizado para integrarlo en su registro TXT SPF.",
+        }
+    if "zoho.com" in joined or "zoho.eu" in joined:
+        return {
+            "name": "Zoho Mail",
+            "action": "Publique un registro TXT SPF en su DNS autorizando los servidores de Zoho Mail (p. ej. include:zoho.com según su región).",
+        }
+    if "secureserver.net" in joined:
+        return {
+            "name": "GoDaddy / SecureServer",
+            "action": f"Se detectaron servidores MX en GoDaddy/SecureServer ({', '.join(exchanges[:2])}). Publique el registro TXT SPF con los servidores autorizados por su proveedor.",
+        }
+
+    return {
+        "name": exchanges[0],
+        "action": f"Se detectaron servidores MX ({', '.join(exchanges[:2])}). Publique un registro TXT SPF en su DNS autorizando únicamente esos servidores y sus plataformas de envío legítimas.",
+    }
+
+
 def fetch_http_info(domain: str, timeout: float = 5.0, max_redirects: int = 5) -> dict:
     info = {
         "url": None,
@@ -349,6 +421,8 @@ def fetch_http_info(domain: str, timeout: float = 5.0, max_redirects: int = 5) -
         "x_powered_by": None,
         "content_type": None,
         "title": None,
+        "title_note": None,
+        "access_limited": False,
         "html": None,
         "redirect_chain": [],
         "error": None
@@ -395,9 +469,17 @@ def fetch_http_info(domain: str, timeout: float = 5.0, max_redirects: int = 5) -
             info["content_type"] = response.headers.get("Content-Type")
             text = response.text
             info["html"] = text
-            title_match = re.search(r"<title>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
-            if title_match:
-                info["title"] = title_match.group(1).strip()
+            if response.status_code in (401, 403, 429, 451):
+                info["access_limited"] = True
+                info["title"] = None
+                info["title_note"] = (
+                    f"Acceso restringido por servidor o WAF (HTTP {response.status_code}); "
+                    "no se capturó el título real del sitio."
+                )
+            else:
+                title_match = re.search(r"<title>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+                if title_match:
+                    info["title"] = title_match.group(1).strip()
             return info
         except SSRFBlockedError:
             raise
@@ -431,36 +513,40 @@ def compute_risk_score(report: dict) -> dict:
 
     if not report.get("spf"):
         score += 20
-        components.append({"issue": "Missing SPF", "points": 20})
+        components.append({"issue": "Registro SPF no configurado", "points": 20})
 
     if not report.get("dmarc"):
         score += 20
-        components.append({"issue": "Missing DMARC", "points": 20})
+        components.append({"issue": "Política DMARC no configurada", "points": 20})
 
     ssl_info = report.get("ssl", {}) or {}
     ssl_error = ssl_info.get("error")
-    ssl_bad = False
+    ssl_issue_label = None
     if ssl_error:
-        ssl_bad = True
+        www_ssl = (report.get("www") or {}).get("ssl") or {}
+        if www_ssl and not www_ssl.get("error") and www_ssl.get("not_after"):
+            ssl_issue_label = "Fallo de negociación SSL/TLS en dominio raíz (www operativo)"
+        else:
+            ssl_issue_label = "Fallo de negociación SSL/TLS en el dominio"
     else:
         not_after = ssl_info.get("not_after")
         if not_after:
             try:
                 expiration = parse_date(not_after)
                 if expiration < datetime.now(timezone.utc):
-                    ssl_bad = True
+                    ssl_issue_label = "Certificado SSL vencido"
                 elif expiration - datetime.now(timezone.utc) < timedelta(days=30):
-                    ssl_bad = True
+                    ssl_issue_label = "Certificado SSL próximo a vencer (< 30 días)"
             except Exception:
-                ssl_bad = False
-    if ssl_bad:
+                ssl_issue_label = None
+    if ssl_issue_label:
         score += 40
-        components.append({"issue": "SSL expired or soon expiring", "points": 40})
+        components.append({"issue": ssl_issue_label, "points": 40})
 
     obsolete = [tech for tech in report.get("technologies", []) if tech in OBSOLETE_TECHS]
     if obsolete:
         score += 15
-        components.append({"issue": "Obsolete technologies detected", "points": 15, "technologies": obsolete})
+        components.append({"issue": "Tecnologías heredadas o expuestas detectadas", "points": 15, "technologies": obsolete})
 
     if score >= 60:
         level = "High"
@@ -480,32 +566,65 @@ def compute_risk_score(report: dict) -> dict:
 
 
 def generate_recommendations(report: dict) -> list:
-    """Generate actionable recommendations based on scan findings."""
+    """Generate actionable recommendations in corporate Spanish based on verified scan findings."""
     recommendations = []
-    
+    domain = report.get("domain") or "sudominio.com"
+    mx_provider = _detect_mx_provider(report.get("mx") or [])
+
     if not report.get("spf"):
+        spf_action = (
+            mx_provider["action"]
+            if mx_provider
+            else "Agregue un registro TXT SPF en su DNS autorizando exclusivamente sus servidores de correo."
+        )
         recommendations.append({
             "type": "High",
-            "title": "Configurar SPF",
-            "description": "El registro SPF no está configurado. Esto permite que atacantes falsifiquen correos desde su dominio.",
-            "action": "Agregue un registro SPF TXT en su DNS con la configuración de sus servidores de correo."
+            "title": "Configurar registro SPF",
+            "description": (
+                f"El dominio {domain} no cuenta con un registro SPF publicado. "
+                "Esto permite que terceros envíen correos suplantando su identidad corporativa."
+            ),
+            "action": spf_action,
         })
-    
+
     if not report.get("dmarc"):
         recommendations.append({
             "type": "High",
-            "title": "Implementar DMARC",
-            "description": "La política DMARC no está configurada. Mejora significativamente la protección contra phishing.",
-            "action": "Implemente una política DMARC en _dmarc.sudominio.com especificando acciones para correos rechazados."
+            "title": "Implementar política DMARC",
+            "description": (
+                f"No se detectó política DMARC en _dmarc.{domain}. "
+                "Sin DMARC, los servidores receptores no tienen instrucción formal para rechazar correos suplantados."
+            ),
+            "action": (
+                f"Publique un registro TXT en _dmarc.{domain} comenzando con monitoreo "
+                "(v=DMARC1; p=none;) y avance progresivamente a p=quarantine o p=reject."
+            ),
         })
-    
+
     ssl_info = report.get("ssl", {}) or {}
+    www_ssl = (report.get("www") or {}).get("ssl") or {}
     if ssl_info.get("error"):
+        exec_msg, clean_evidence = format_ssl_error_executive(ssl_info.get("error"))
+        if www_ssl and not www_ssl.get("error") and www_ssl.get("not_after"):
+            desc = (
+                f"{exec_msg} En contraste, www.{domain} sí presentó un certificado válido "
+                f"(evidencia técnica en dominio raíz: {clean_evidence})."
+            )
+            action = (
+                f"Configure el certificado SSL/TLS y el virtual host HTTPS para el dominio raíz {domain} "
+                f"(o habilite redirección HTTPS hacia www.{domain})."
+            )
+        else:
+            desc = f"{exec_msg} (evidencia técnica: {clean_evidence})."
+            action = (
+                f"Revise la configuración SSL/TLS en el servidor web o balanceador del puerto 443 para {domain} "
+                "y verifique que el certificado y los protocolos TLS modernos estén habilitados."
+            )
         recommendations.append({
             "type": "High",
-            "title": "Verificar Certificado SSL",
-            "description": f"Error en certificado SSL: {ssl_info.get('error')}",
-            "action": "Verifique que el certificado SSL esté instalado correctamente y sea válido."
+            "title": "Corregir negociación SSL/TLS en dominio raíz",
+            "description": desc,
+            "action": action,
         })
     else:
         not_after = ssl_info.get("not_after")
@@ -516,39 +635,39 @@ def generate_recommendations(report: dict) -> list:
                 if days_until_exp < 0:
                     recommendations.append({
                         "type": "Critical",
-                        "title": "Certificado SSL Expirado",
+                        "title": "Renovar certificado SSL vencido",
                         "description": f"El certificado SSL venció hace {abs(days_until_exp)} días.",
-                        "action": "Renueve el certificado SSL inmediatamente."
+                        "action": "Renueve e instale un certificado SSL vigente de inmediato."
                     })
                 elif days_until_exp < 30:
                     recommendations.append({
                         "type": "High",
-                        "title": "SSL Vencerá Pronto",
+                        "title": "Renovar certificado SSL próximo a vencer",
                         "description": f"El certificado SSL vencerá en {days_until_exp} días.",
-                        "action": "Renueve el certificado SSL en los próximos días."
+                        "action": "Programe la renovación automática o manual del certificado SSL antes de su vencimiento."
                     })
             except Exception:
                 pass
-    
+
     # Check for obsolete technologies
     obsolete = [tech for tech in report.get("technologies", []) if tech in OBSOLETE_TECHS]
     if obsolete:
         recommendations.append({
             "type": "Medium",
-            "title": "Tecnologías Obsoletas Detectadas",
-            "description": f"Se detectaron tecnologías obsoletas: {', '.join(obsolete)}",
-            "action": "Considere actualizar a versiones modernas para mejorar seguridad."
+            "title": "Evaluar tecnologías heredadas detectadas",
+            "description": f"Se identificaron componentes en cabeceras o HTML público: {', '.join(obsolete)}.",
+            "action": "Verifique que operen en versiones con soporte de seguridad vigente y reduzca cabeceras de versión innecesarias."
         })
-    
+
     # If no major issues, add positive recommendation
     if not recommendations:
         recommendations.append({
             "type": "Low",
-            "title": "Configuración Adecuada",
-            "description": "El dominio tiene una configuración de seguridad de correo adecuada.",
-            "action": "Continúe monitoreando la seguridad regularmente."
+            "title": "Postura externa adecuada",
+            "description": "El dominio presenta una configuración base adecuada de correo y cifrado TLS en los controles evaluados.",
+            "action": "Mantenga monitoreo periódico para detectar cambios de DNS o vencimientos próximos."
         })
-    
+
     return recommendations
 
 
@@ -577,6 +696,32 @@ def enumerate_subdomains(domain: str, resolver: dns.resolver.Resolver) -> list:
     if wildcard and found:
         return [{"note": "Wildcard DNS detected; subdomain results may be unreliable."}] + found
     return found
+
+
+def _probe_www_host(domain: str, timeout: float = 3.5) -> dict:
+    """Evaluate www.<domain> separately for SSL/TLS and HTTP without altering apex findings."""
+    www_domain = f"www.{domain}"
+    www_report = {
+        "domain": www_domain,
+        "resolved": False,
+        "ip": None,
+        "ssl": {},
+        "http": {},
+        "error": None,
+    }
+    try:
+        ips = resolve_and_validate_domain(www_domain)
+        www_report["resolved"] = True
+        www_report["ip"] = ips[0]
+        www_report["ssl"] = query_ssl(www_domain, timeout=timeout)
+        www_report["http"] = fetch_http_info(www_domain, timeout=timeout)
+    except SSRFBlockedError as exc:
+        www_report["error"] = str(exc)
+    except socket.gaierror:
+        www_report["error"] = f"{www_domain} no resuelve en DNS."
+    except Exception as exc:
+        www_report["error"] = str(exc)
+    return www_report
 
 
 def scan_target(domain: str, resolver_timeout: float = 3.0, fast_mode: bool = True,
@@ -678,6 +823,9 @@ def scan_target(domain: str, resolver_timeout: float = 3.0, fast_mode: bool = Tr
     report["technologies"] = detect_technologies(
         report["http"].get("headers", {}), report["http"].get("html", "")
     )
+
+    if not domain.startswith("www."):
+        report["www"] = _probe_www_host(domain, timeout=3.5)
 
     # DNS brute-force subdomains: pro and corporate
     if depth in ("pro", "corporate"):

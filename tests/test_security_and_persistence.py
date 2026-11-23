@@ -251,6 +251,65 @@ class DnsAndHttpErrorDistinctionTests(unittest.TestCase):
         self.assertGreaterEqual(len(info["redirect_chain"]), 1)
         self.assertEqual(info["redirect_chain"][0]["location"], "http://auto-money.co.uk")
 
+    def test_fetch_http_info_records_403_waf_as_access_limited_without_spoofing_ua(self):
+        forbidden_resp = MagicMock()
+        forbidden_resp.status_code = 403
+        forbidden_resp.url = "https://example.com"
+        forbidden_resp.headers = {"Server": "openresty", "Content-Type": "text/html"}
+        forbidden_resp.text = "<html><title>403 Forbidden</title></html>"
+
+        with patch("scan_target.resolve_and_validate_domain", return_value=["93.184.216.34"]), patch(
+            "scan_target.requests.get", return_value=forbidden_resp
+        ) as mock_get:
+            info = scan_target.fetch_http_info("example.com", timeout=2.0)
+
+        self.assertTrue(info["access_limited"])
+        self.assertEqual(info["status_code"], 403)
+        self.assertIsNone(info["title"])
+        self.assertIn("403", info["title_note"])
+        self.assertEqual(mock_get.call_args.kwargs["headers"]["User-Agent"], "PRAETOR-Scanner/1.0")
+
+    def test_risk_and_recommendations_distinguish_tls_handshake_and_use_mx_provider(self):
+        report = {
+            "domain": "ejemplo.com.mx",
+            "ip": "64.29.145.9",
+            "mx": [{"exchange": "mx1.alestra.net.mx", "preference": 10}],
+            "spf": None,
+            "dmarc": None,
+            "ssl": {"error": "[SSL: SSLV3_ALERT_HANDSHAKE_FAILURE] sslv3 alert handshake failure (_ssl.c:1006)"},
+            "http": {"status_code": 403, "access_limited": True, "title": None, "server": "openresty"},
+            "www": {
+                "domain": "www.ejemplo.com.mx",
+                "resolved": True,
+                "ssl": {"issuer": "DigiCert", "not_after": "Dec 31 23:59:59 2027 GMT", "error": None},
+                "http": {"status_code": 200, "title": "Sitio Oficial", "access_limited": False},
+            },
+            "technologies": [],
+            "errors": [],
+        }
+        scored = scan_target.compute_risk_score(report)
+        issues = [c["issue"] for c in scored["risk_components"]]
+        self.assertTrue(any("Fallo de negociación SSL/TLS" in i for i in issues))
+        self.assertFalse(any("expired" in i.lower() for i in issues))
+
+        rec_text = " ".join(
+            f"{r['title']} {r['description']} {r['action']}" for r in scored["recommendations"]
+        )
+        self.assertIn("Alestra", rec_text)
+        self.assertIn("_dmarc.ejemplo.com.mx", rec_text)
+        self.assertNotIn("(_ssl.c:1006)", rec_text)
+
+        import report_generator
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_out = os.path.join(tmpdir, "test_es.pdf")
+            report_generator.generate_report(scored, output_path=pdf_out)
+            self.assertTrue(os.path.exists(pdf_out))
+            with open(pdf_out, "rb") as f:
+                pdf_bytes = f.read()
+            self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+            # Verify single-page Express report (ReportLab writes "/Count 1" for 1 page)
+            self.assertIn(b"/Count 1", pdf_bytes)
+
 
 class MonitoringCronTests(unittest.TestCase):
     def setUp(self):

@@ -1,9 +1,10 @@
 # Imagen base ligera y compatible con Flask/Gunicorn
 FROM python:3.11-slim
 
-# Logs en tiempo real y sin archivos .pyc
+# Logs en tiempo real, sin archivos .pyc y HOME escribible para usuario sin home
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    HOME=/tmp
 
 WORKDIR /app
 

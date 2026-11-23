@@ -68,12 +68,12 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
 height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
 <!-- End Google Tag Manager (noscript) -->
     <div class="box">
-        <h1>✅ ¡PAGO CONFIRMADO!</h1>
-        <p style="color:#888;">Tu reporte está listo para descargar</p>
+        <h1 id="statusTitle">{{ status_title }}</h1>
+        <p id="statusSubtitle" style="color:#888;">{{ status_subtitle }}</p>
 
         <div id="waitingSection">
             <p><span class="loading"></span> Preparando tu reporte...</p>
-            <p class="info">Esto puede tomar hasta 30 segundos</p>
+            <p class="info">Esto puede tomar hasta 60 segundos mientras confirmamos el pago y generamos el PDF.</p>
         </div>
 
         <div id="downloadSection" style="display:none;">
@@ -81,6 +81,13 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
                 📥 DESCARGAR REPORTE
             </button>
             <p class="info">Guarda el PDF en tu dispositivo. Puedes volver a esta página para descargarlo de nuevo.</p>
+        </div>
+
+        <div id="retrySection" style="display:none;">
+            <p class="info">La confirmación o generación del reporte sigue en proceso.</p>
+            <button class="btn" onclick="retryCheck()">
+                🔄 VERIFICAR ESTADO NUEVAMENTE
+            </button>
         </div>
 
         <div id="loadingSection" style="display:none;">
@@ -94,18 +101,23 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
         const verifiedPlan = '{{ plan }}';
         const verifiedAmount = Number('{{ amount }}') || 2999;
         const verifiedCurrency = '{{ currency }}' || 'MXN';
+        let paymentVerified = ('{{ payment_verified }}' === 'true');
         window.dataLayer = window.dataLayer || [];
-        if (analyticsTxId && !sessionStorage.getItem('praetor_purchase_' + analyticsTxId)) {
-            window.dataLayer.push({
-                event: 'purchase',
-                transaction_id: analyticsTxId,
-                plan: verifiedPlan,
-                value: verifiedAmount,
-                currency: verifiedCurrency,
-                payment_verified: true
-            });
-            sessionStorage.setItem('praetor_purchase_' + analyticsTxId, '1');
+
+        function pushVerifiedPurchase() {
+            if (paymentVerified && analyticsTxId && !sessionStorage.getItem('praetor_purchase_' + analyticsTxId)) {
+                window.dataLayer.push({
+                    event: 'purchase',
+                    transaction_id: analyticsTxId,
+                    plan: verifiedPlan,
+                    value: verifiedAmount,
+                    currency: verifiedCurrency,
+                    payment_verified: true
+                });
+                sessionStorage.setItem('praetor_purchase_' + analyticsTxId, '1');
+            }
         }
+        pushVerifiedPurchase();
 
         function startDownload() {
             document.getElementById('downloadSection').style.display = 'none';
@@ -117,27 +129,37 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
             fetch('/download/' + reportId, {method: 'HEAD'})
                 .then(r => {
                     if (r.ok) {
+                        paymentVerified = true;
+                        pushVerifiedPurchase();
+                        document.getElementById('statusTitle').textContent = '✅ ¡PAGO CONFIRMADO!';
+                        document.getElementById('statusSubtitle').textContent = 'Tu reporte está listo para descargar';
                         document.getElementById('waitingSection').style.display = 'none';
+                        document.getElementById('retrySection').style.display = 'none';
                         document.getElementById('downloadSection').style.display = 'block';
                     } else if (attempts > 1) {
-                        setTimeout(() => checkReady(attempts - 1), 3000);
+                        setTimeout(() => checkReady(attempts - 1), 2500);
                     } else {
-                        // Mostrar botón de todos modos después de timeout
                         document.getElementById('waitingSection').style.display = 'none';
-                        document.getElementById('downloadSection').style.display = 'block';
+                        document.getElementById('retrySection').style.display = 'block';
                     }
                 })
                 .catch(() => {
-                    if (attempts > 1) setTimeout(() => checkReady(attempts - 1), 3000);
+                    if (attempts > 1) setTimeout(() => checkReady(attempts - 1), 2500);
                     else {
                         document.getElementById('waitingSection').style.display = 'none';
-                        document.getElementById('downloadSection').style.display = 'block';
+                        document.getElementById('retrySection').style.display = 'block';
                     }
                 });
         }
 
-        // Esperar 3 segundos y luego empezar a verificar (hasta 10 intentos = ~30 seg)
-        setTimeout(() => checkReady(10), 3000);
+        function retryCheck() {
+            document.getElementById('retrySection').style.display = 'none';
+            document.getElementById('waitingSection').style.display = 'block';
+            checkReady(24);
+        }
+
+        // Empezar a verificar disponibilidad del PDF (hasta 24 intentos = ~60 seg)
+        setTimeout(() => checkReady(24), 1500);
     </script>
 </body>
 </html>

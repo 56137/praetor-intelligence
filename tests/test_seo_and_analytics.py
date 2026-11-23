@@ -111,7 +111,10 @@ class BilingualSeoAndAnalyticsTests(unittest.TestCase):
             return_value=(0, {"report_id": report_id, "status": "pending", "plan": "pro"}),
         ):
             unpaid = self.client.get(f"/success/{report_id}")
-            self.assertEqual(unpaid.status_code, 404)
+            self.assertEqual(unpaid.status_code, 200)
+            self.assertIn("Confirmando tu pago", unpaid.get_data(as_text=True))
+            self.assertIn("let paymentVerified = ('false' === 'true')", unpaid.get_data(as_text=True))
+            self.assertEqual(self.client.get(f"/download/{report_id}").status_code, 404)
 
         with patch.object(
             app_module,
@@ -170,10 +173,21 @@ class BilingualSeoAndAnalyticsTests(unittest.TestCase):
         ):
             chk = self.client.post(
                 "/create-checkout-session",
-                json={"domain": "example.com", "email": "en@example.com", "plan": "pro"},
+                json={"domain": "example.com", "email": "en@example.com", "plan": "express"},
             )
             self.assertEqual(chk.status_code, 200)
             self.assertEqual(chk.get_json()["url"], fake_session.url)
+
+    def test_no_index_header_only_when_explicitly_enabled(self):
+        with patch.dict("os.environ", {"NO_INDEX": "true"}):
+            for path in ("/", "/en/", "/status"):
+                resp = self.client.get(path)
+                self.assertEqual(resp.headers.get("X-Robots-Tag"), "noindex, nofollow")
+
+        with patch.dict("os.environ", {"NO_INDEX": "false"}):
+            for path in ("/", "/en/", "/status"):
+                resp = self.client.get(path)
+                self.assertIsNone(resp.headers.get("X-Robots-Tag"))
 
 
 if __name__ == "__main__":

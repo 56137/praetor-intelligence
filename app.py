@@ -109,6 +109,11 @@ def _use_db() -> bool:
     return bool(_effective_database_url()) and PSYCOPG2_AVAILABLE
 
 
+def _is_database_required() -> bool:
+    """Cuando REQUIRE_DATABASE=true (ej. staging), prohíbe fallback a JSON si falta PostgreSQL."""
+    return os.getenv('REQUIRE_DATABASE', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
 def _get_conn():
     """Abre una conexión a PostgreSQL usando DATABASE_URL."""
     db_url = _effective_database_url()
@@ -146,6 +151,22 @@ def init_db() -> bool:
                 ALTER TABLE leads ADD COLUMN IF NOT EXISTS pdf_data BYTEA;
                 ALTER TABLE leads ADD COLUMN IF NOT EXISTS email_status TEXT;
                 ALTER TABLE leads ADD COLUMN IF NOT EXISTS scan_error TEXT;
+                CREATE TABLE IF NOT EXISTS webhook_quarantine (
+                    id              SERIAL PRIMARY KEY,
+                    event_id        TEXT UNIQUE,
+                    session_id      TEXT,
+                    report_id       TEXT,
+                    domain          TEXT,
+                    customer_email  TEXT,
+                    plan            TEXT NOT NULL,
+                    amount_total    INTEGER,
+                    currency        TEXT,
+                    payment_status  TEXT,
+                    created_at      TIMESTAMP DEFAULT NOW(),
+                    review_status   TEXT NOT NULL DEFAULT 'pending_manual_review'
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_webhook_quarantine_session_id
+                    ON webhook_quarantine (session_id) WHERE session_id IS NOT NULL;
             """)
         conn.commit()
         _DB_INITIALIZED = True
@@ -191,6 +212,107 @@ def _file_save_leads(leads: list) -> None:
     leads_file = _leads_file_path()
     with open(leads_file, 'w', encoding='utf-8') as f:
         json.dump(leads, f, indent=2, ensure_ascii=False)
+
+
+def _quarantine_file_path() -> str:
+    return os.path.join(BASE_DIR, 'webhook_quarantine.json')
+
+
+def _file_load_quarantine() -> list:
+    q_file = _quarantine_file_path()
+    if not os.path.exists(q_file):
+        return []
+    with open(q_file, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    if not isinstance(data, list):
+        raise ValueError("webhook_quarantine.json must contain a JSON list")
+    return data
+
+
+def _file_save_quarantine(items: list) -> None:
+    q_file = _quarantine_file_path()
+    with open(q_file, 'w', encoding='utf-8') as f:
+        json.dump(items, f, indent=2, ensure_ascii=False)
+
+
+def db_quarantine_disabled_plan_event(record: dict) -> tuple[bool, dict]:
+    """Persist a disabled-plan Stripe webhook event for manual review with idempotency."""
+    event_id = (record.get('event_id') or '').strip() or None
+    session_id = (record.get('session_id') or '').strip() or None
+
+    if _use_db():
+        _ensure_db_ready()
+        conn = _get_conn()
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                if event_id:
+                    cur.execute(
+                        "SELECT * FROM webhook_quarantine WHERE event_id = %s LIMIT 1",
+                        (event_id,),
+                    )
+                    existing = cur.fetchone()
+                    if existing:
+                        return False, _serialize_dates(dict(existing))
+                if session_id:
+                    cur.execute(
+                        "SELECT * FROM webhook_quarantine WHERE session_id = %s LIMIT 1",
+                        (session_id,),
+                    )
+                    existing = cur.fetchone()
+                    if existing:
+                        return False, _serialize_dates(dict(existing))
+
+                cur.execute(
+                    """
+                    INSERT INTO webhook_quarantine (
+                        event_id, session_id, report_id, domain, customer_email,
+                        plan, amount_total, currency, payment_status, created_at, review_status
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (
+                        event_id,
+                        session_id,
+                        record.get('report_id'),
+                        record.get('domain'),
+                        record.get('customer_email'),
+                        record.get('plan'),
+                        record.get('amount_total'),
+                        record.get('currency'),
+                        record.get('payment_status'),
+                        record.get('created_at') or datetime.now().isoformat(),
+                        record.get('review_status') or 'pending_manual_review',
+                    ),
+                )
+                inserted = dict(cur.fetchone())
+            conn.commit()
+            return True, _serialize_dates(inserted)
+        finally:
+            conn.close()
+
+    items = _file_load_quarantine()
+    for item in items:
+        if event_id and item.get('event_id') == event_id:
+            return False, item
+        if session_id and item.get('session_id') == session_id:
+            return False, item
+
+    stored = {
+        'event_id': event_id,
+        'session_id': session_id,
+        'report_id': record.get('report_id'),
+        'domain': record.get('domain'),
+        'customer_email': record.get('customer_email'),
+        'plan': record.get('plan'),
+        'amount_total': record.get('amount_total'),
+        'currency': record.get('currency'),
+        'payment_status': record.get('payment_status'),
+        'created_at': record.get('created_at') or datetime.now().isoformat(),
+        'review_status': record.get('review_status') or 'pending_manual_review',
+    }
+    items.append(stored)
+    _file_save_quarantine(items)
+    return True, stored
 
 
 def db_get_all_leads() -> list:
@@ -518,6 +640,18 @@ def _validate_checkout_domain(raw_domain: str) -> str:
     return domain
 
 
+def _is_no_index_enabled() -> bool:
+    return os.getenv('NO_INDEX', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+@app.after_request
+def apply_staging_noindex_header(response):
+    """Apply X-Robots-Tag: noindex, nofollow only when NO_INDEX=true is explicitly configured."""
+    if _is_no_index_enabled():
+        response.headers['X-Robots-Tag'] = 'noindex, nofollow'
+    return response
+
+
 # ==========================================
 # RUTAS DE API
 # ==========================================
@@ -541,13 +675,28 @@ def home():
     })
 
 
+def get_production_config_status() -> dict:
+    """Return safe boolean readiness flags for required production env vars without exposing secrets."""
+    gmail_user = (GMAIL_USER or os.getenv('GMAIL_USER', '')).strip()
+    gmail_pass = (GMAIL_APP_PASSWORD or os.getenv('GMAIL_APP_PASSWORD', '')).strip()
+    db_url = _effective_database_url()
+    return {
+        'stripe_secret_configured': bool(_configured_stripe_secret_key()),
+        'stripe_webhook_configured': bool(_configured_stripe_webhook_secret()),
+        'database_persistent': bool(db_url and PSYCOPG2_AVAILABLE),
+        'require_database': _is_database_required(),
+        'smtp_configured': bool(gmail_user and gmail_pass),
+    }
+
+
 @app.route('/status')
 def status():
-    # Public health endpoint: expose operational state, never customer or revenue counts.
+    # Public health endpoint: expose operational state, never customer, revenue, or secret values.
     return jsonify({
         'status': 'online',
         'timestamp': datetime.now().isoformat(),
-        'storage': 'postgres' if _use_db() else 'file'
+        'storage': 'postgres' if _use_db() else 'file',
+        'config_checks': get_production_config_status(),
     })
 
 
@@ -594,9 +743,24 @@ def _configured_stripe_webhook_secret() -> str:
     return '' if val == 'whsec_placeholder' else val
 
 
+PLAN_PRICES_MXN_CENTS = {
+    'express': 299900,
+    'pro': 699900,
+    'corporate': 1099900,
+    'monitoring': 399900,
+}
+ENABLED_CHECKOUT_PLANS = {'express'}
+CONTROLLED_PLAN_DISABLED_MSG = (
+    'Este paquete está temporalmente bajo habilitación controlada. '
+    'Comienza con la auditoría Express o contacta con PRAETOR.'
+)
+
+
 @app.route('/create-checkout-session', methods=['POST'])
 def create_checkout_session():
     """Crear sesión de Stripe para pago"""
+    if _is_database_required() and not _use_db():
+        return jsonify({'error': 'Database persistence is required and not configured'}), 503
     stripe_key = _configured_stripe_secret_key()
     if not stripe_key:
         return jsonify({'error': 'Payments are not configured'}), 503
@@ -613,10 +777,11 @@ def create_checkout_session():
         if not re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$', email):
             email = ''
         plan = str(data.get('plan', 'express')).lower()
-        plan_prices = {'express': 299900, 'pro': 699900, 'corporate': 1099900, 'monitoring': 399900}
-        if plan not in plan_prices:
+        if plan not in PLAN_PRICES_MXN_CENTS:
             return jsonify({'error': 'Plan no válido'}), 400
-        price_amount = plan_prices[plan]
+        if plan not in ENABLED_CHECKOUT_PLANS:
+            return jsonify({'error': CONTROLLED_PLAN_DISABLED_MSG}), 403
+        price_amount = PLAN_PRICES_MXN_CENTS[plan]
 
         report_id = uuid.uuid4().hex
 
@@ -673,6 +838,8 @@ def create_checkout_session():
 @app.route('/webhook/stripe', methods=['POST'])
 def stripe_webhook():
     """Webhook de Stripe para confirmar pagos"""
+    if _is_database_required() and not _use_db():
+        return jsonify({'error': 'Database persistence is required and not configured'}), 503
     webhook_secret = _configured_stripe_webhook_secret()
     if not webhook_secret:
         return jsonify({'error': 'Webhook is not configured'}), 503
@@ -711,7 +878,43 @@ def stripe_webhook():
             return jsonify({'status': 'already_processed'}), 200
 
         effective_domain = domain or (lead.get('domain') if lead else None) or 'unknown'
-        effective_plan = plan or (lead.get('plan') if lead else 'express')
+        effective_plan = (plan or (lead.get('plan') if lead else 'express') or 'express').lower()
+        if effective_plan not in ENABLED_CHECKOUT_PLANS:
+            quarantine_record = {
+                'event_id': event.get('id'),
+                'session_id': session_id,
+                'report_id': report_id,
+                'domain': effective_domain,
+                'customer_email': customer_email,
+                'plan': effective_plan,
+                'amount_total': session.get('amount_total'),
+                'currency': session.get('currency'),
+                'payment_status': payment_status,
+                'created_at': datetime.now().isoformat(),
+                'review_status': 'pending_manual_review',
+            }
+            try:
+                is_new, stored = db_quarantine_disabled_plan_event(quarantine_record)
+            except Exception as q_exc:
+                webhook_logger.error(
+                    f"❌ Error persistiendo evento en cuarentena (event_id={event.get('id')}, plan={effective_plan}): {q_exc}"
+                )
+                return jsonify({
+                    'status': 'quarantine_persistence_failed',
+                    'error': 'Unable to persist disabled-plan webhook event',
+                }), 500
+
+            webhook_logger.warning(
+                f"⛔ Evento de plan deshabilitado en cuarentena ({'nuevo' if is_new else 'duplicado'}): "
+                f"plan={effective_plan}, event_id={event.get('id')}, session_id={session_id}"
+            )
+            return jsonify({
+                'status': 'quarantined_for_manual_review' if is_new else 'already_quarantined',
+                'event_id': stored.get('event_id'),
+                'session_id': stored.get('session_id'),
+                'plan': effective_plan,
+                'review_status': stored.get('review_status', 'pending_manual_review'),
+            }), 200
         paid_now = datetime.now().isoformat()
 
         if lead:
@@ -807,18 +1010,28 @@ def download_report(report_id):
 
 @app.route('/success/<report_id>')
 def success_page(report_id):
-    """Página de éxito con descarga automática únicamente para reportes pagados."""
+    """Página de estado pospago: muestra espera si está pending y descarga cuando está paid."""
     if not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', report_id or ''):
         return jsonify({'error': 'Report not found'}), 404
     _, lead = find_lead_by_report_id(report_id)
-    if not lead or lead.get('status') != 'paid':
+    lead_status = (lead.get('status') or '').lower() if lead else ''
+    if not lead or lead_status not in ('pending', 'paid'):
         return jsonify({'error': 'Report not found'}), 404
+
+    is_paid = (lead_status == 'paid')
     pdf_file = os.path.basename(lead.get('pdf_file') or f"REPORT_{report_id}.pdf")
     verified_plan = str(lead.get('plan') or 'express').lower()
     plan_amounts_mxn = {'express': 2999, 'pro': 6999, 'corporate': 10999, 'monitoring': 3999}
     verified_amount = plan_amounts_mxn.get(verified_plan, 2999)
     verified_currency = os.getenv('STRIPE_CURRENCY', 'mxn').upper()
     analytics_tx_id = hashlib.sha256(f"praetor-tx:{report_id}".encode('utf-8')).hexdigest()[:16]
+    status_title = '✅ ¡PAGO CONFIRMADO!' if is_paid else '⏳ Confirmando tu pago...'
+    status_subtitle = (
+        'Tu reporte está en preparación o listo para descargar'
+        if is_paid
+        else 'Tu pedido está registrado; estamos esperando la confirmación de Stripe para generar tu reporte.'
+    )
+    payment_verified_js = 'true' if is_paid else 'false'
 
     if os.path.exists(TEMPLATE_FILE):
         with open(TEMPLATE_FILE, 'r', encoding='utf-8') as f:
@@ -829,7 +1042,20 @@ def success_page(report_id):
         html_content = html_content.replace('{{ plan }}', verified_plan)
         html_content = html_content.replace('{{ amount }}', str(verified_amount))
         html_content = html_content.replace('{{ currency }}', verified_currency)
+        html_content = html_content.replace('{{ status_title }}', status_title)
+        html_content = html_content.replace('{{ status_subtitle }}', status_subtitle)
+        html_content = html_content.replace('{{ payment_verified }}', payment_verified_js)
         return html_content, 200, {'Content-Type': 'text/html'}
+
+    purchase_script = ""
+    if is_paid:
+        purchase_script = f"""
+            window.dataLayer = window.dataLayer || [];
+            if (!sessionStorage.getItem('praetor_purchase_{analytics_tx_id}')) {{
+                window.dataLayer.push({{event:'purchase',transaction_id:'{analytics_tx_id}',plan:'{verified_plan}',value:{verified_amount},currency:'{verified_currency}',payment_verified:true}});
+                sessionStorage.setItem('praetor_purchase_{analytics_tx_id}', '1');
+            }}
+        """
 
     return f"""
     <!DOCTYPE html>
@@ -850,20 +1076,30 @@ def success_page(report_id):
     </head>
     <body>
         <div class="box">
-            <h1>✅ ¡PAGO CONFIRMADO!</h1>
-            <p style="color:#94a3b8;">Tu reporte está listo para descargar</p>
-            <a href="/download/{report_id}" class="btn">📥 DESCARGAR REPORTE</a>
+            <h1>{status_title}</h1>
+            <p style="color:#94a3b8;">{status_subtitle}</p>
+            <div id="downloadArea" style="display:{'block' if is_paid else 'none'};">
+                <a href="/download/{report_id}" class="btn">📥 DESCARGAR REPORTE</a>
+            </div>
             <p class="info">También recibirás una copia por correo electrónico</p>
         </div>
         <script>
-            window.dataLayer = window.dataLayer || [];
-            if (!sessionStorage.getItem('praetor_purchase_{analytics_tx_id}')) {{
-                window.dataLayer.push({{event:'purchase',transaction_id:'{analytics_tx_id}',plan:'{verified_plan}',value:{verified_amount},currency:'{verified_currency}',payment_verified:true}});
-                sessionStorage.setItem('praetor_purchase_{analytics_tx_id}', '1');
+            {purchase_script}
+            function checkReady(attempts) {{
+                fetch('/download/{report_id}', {{method: 'HEAD'}})
+                    .then(r => {{
+                        if (r.ok) {{
+                            document.querySelector('h1').textContent = '✅ ¡PAGO CONFIRMADO!';
+                            document.getElementById('downloadArea').style.display = 'block';
+                        }} else if (attempts > 1) {{
+                            setTimeout(() => checkReady(attempts - 1), 2500);
+                        }}
+                    }})
+                    .catch(() => {{
+                        if (attempts > 1) setTimeout(() => checkReady(attempts - 1), 2500);
+                    }});
             }}
-            setTimeout(() => {{
-                window.location.href = '/download/{report_id}';
-            }}, 1500);
+            setTimeout(() => checkReady(24), 1500);
         </script>
     </body>
     </html>
