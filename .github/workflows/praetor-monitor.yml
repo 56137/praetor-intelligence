@@ -29,8 +29,24 @@ jobs:
         run: |
           set -euo pipefail
           BASE_URL="${PRAETOR_BASE_URL%/}"
-          curl --fail-with-body --silent --show-error \
+          RESPONSE="$(curl --fail-with-body --silent --show-error \
             --connect-timeout 15 --max-time 900 --retry 2 --retry-delay 10 \
             -X POST "${BASE_URL}/cron/monitor" \
             -H "X-Cron-Secret: ${PRAETOR_CRON_SECRET}" \
-            -H "Accept: application/json"
+            -H "Accept: application/json")"
+
+          # The API may return HTTP 200 while individual domain scans fail.
+          # Validate the complete JSON payload so CI cannot report a false success.
+          if ! jq -e '
+            type == "object" and
+            .status == "done" and
+            (.scanned | type == "number") and
+            (.results | type == "array") and
+            (.scanned == (.results | length)) and
+            all(.results[]; (has("error") | not))
+          ' <<< "$RESPONSE" >/dev/null; then
+            echo "Monitoring returned invalid/incomplete JSON or one or more scan errors."
+            exit 1
+          fi
+
+          jq -r '"Monitoring completed: scanned=\(.scanned), failed=0"' <<< "$RESPONSE"
