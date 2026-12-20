@@ -1,0 +1,52 @@
+name: PRAETOR scheduled monitoring
+
+on:
+  schedule:
+    # Daily at 09:00 UTC (01:00 in Ensenada during standard time).
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Validate monitoring secrets
+        env:
+          PRAETOR_BASE_URL: ${{ secrets.PRAETOR_BASE_URL }}
+          PRAETOR_CRON_SECRET: ${{ secrets.PRAETOR_CRON_SECRET }}
+        run: |
+          test -n "$PRAETOR_BASE_URL" || { echo "Missing PRAETOR_BASE_URL repository secret"; exit 1; }
+          test -n "$PRAETOR_CRON_SECRET" || { echo "Missing PRAETOR_CRON_SECRET repository secret"; exit 1; }
+
+      - name: Run paid-plan monitoring
+        env:
+          PRAETOR_BASE_URL: ${{ secrets.PRAETOR_BASE_URL }}
+          PRAETOR_CRON_SECRET: ${{ secrets.PRAETOR_CRON_SECRET }}
+        run: |
+          set -euo pipefail
+          BASE_URL="${PRAETOR_BASE_URL%/}"
+          RESPONSE="$(curl --fail-with-body --silent --show-error \
+            --connect-timeout 15 --max-time 900 --retry 2 --retry-delay 10 \
+            -X POST "${BASE_URL}/cron/monitor" \
+            -H "X-Cron-Secret: ${PRAETOR_CRON_SECRET}" \
+            -H "Accept: application/json")"
+
+          # The API may return HTTP 200 while individual domain scans fail.
+          # Validate the complete JSON payload so CI cannot report a false success.
+          if ! jq -e '
+            type == "object" and
+            .status == "done" and
+            (.scanned | type == "number") and
+            (.results | type == "array") and
+            (.scanned == (.results | length)) and
+            all(.results[]; (has("error") | not))
+          ' <<< "$RESPONSE" >/dev/null; then
+            echo "Monitoring returned invalid/incomplete JSON or one or more scan errors."
+            exit 1
+          fi
+
+          jq -r '"Monitoring completed: scanned=\(.scanned), failed=0"' <<< "$RESPONSE"

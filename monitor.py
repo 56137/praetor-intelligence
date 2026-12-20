@@ -27,7 +27,13 @@ except ImportError:
 
 
 def _use_db() -> bool:
-    return bool(os.getenv("DATABASE_URL", "").strip()) and PSYCOPG2_AVAILABLE
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    require_database = os.getenv("REQUIRE_DATABASE", "").strip().lower() in ("1", "true", "yes", "on")
+    if require_database and not database_url:
+        raise RuntimeError("REQUIRE_DATABASE is enabled but DATABASE_URL is not configured")
+    if require_database and not PSYCOPG2_AVAILABLE:
+        raise RuntimeError("REQUIRE_DATABASE is enabled but psycopg2 is unavailable")
+    return bool(database_url) and PSYCOPG2_AVAILABLE
 
 
 def _get_conn():
@@ -91,8 +97,8 @@ def get_previous_scan(domain: str) -> dict | None:
                         return row[0] if isinstance(row[0], dict) else json.loads(row[0])
             finally:
                 conn.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError(f"PostgreSQL monitoring history read failed: {exc}") from exc
 
     history = _load_history_file()
     entry = history.get(domain)
@@ -119,8 +125,8 @@ def store_scan(domain: str, scan: dict) -> None:
                 return
             finally:
                 conn.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError(f"PostgreSQL monitoring history write failed: {exc}") from exc
 
     history = _load_history_file()
     if domain not in history or not isinstance(history[domain], dict):

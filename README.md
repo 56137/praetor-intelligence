@@ -121,3 +121,16 @@ See [docs/SECURITY_AUTHENTICATION.md](docs/SECURITY_AUTHENTICATION.md) for the a
 - [ ] Move long-running scans and PDF generation to an asynchronous background worker queue
 - [ ] Expand integration tests for PostgreSQL persistence and monitoring diff alerts
 - [ ] Harden multi-tenant organization bootstrap and role-guard enforcement in Supabase migrations
+
+## Scheduled Monitoring Setup
+
+The repository includes `.github/workflows/praetor-monitor.yml`, which invokes the protected `POST /cron/monitor` endpoint daily at 09:00 UTC and supports manual runs through GitHub Actions.
+
+Configure these **GitHub Actions repository secrets** before enabling scheduled monitoring:
+
+- `PRAETOR_BASE_URL`: production backend base URL (for example, the Render service URL).
+- `PRAETOR_CRON_SECRET`: the exact value configured as `CRON_SECRET` in the backend service.
+
+Do not commit either value to the repository or print them in workflow logs. The workflow fails closed when either secret is missing. After configuring them, run the workflow manually once and inspect the JSON response and Render application logs before relying on the daily schedule.
+
+The current backend monitor selects paid Pro, Corporate, and Monitoring leads. Subscription lifecycle handling (renewals, failed invoices, and cancellations) must be completed before treating this selection as a definitive active-entitlement check.
