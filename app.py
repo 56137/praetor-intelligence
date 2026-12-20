@@ -105,8 +105,14 @@ def _effective_database_url() -> str:
 
 
 def _use_db() -> bool:
-    """Determina si se usa PostgreSQL o almacenamiento local en JSON."""
-    return bool(_effective_database_url()) and PSYCOPG2_AVAILABLE
+    """Select PostgreSQL; optionally fail closed when production requires durable storage."""
+    database_url = _effective_database_url()
+    require_database = os.getenv('REQUIRE_DATABASE', '').strip().lower() in ('1', 'true', 'yes', 'on')
+    if require_database and not database_url:
+        raise RuntimeError('REQUIRE_DATABASE is enabled but DATABASE_URL is not configured')
+    if require_database and not PSYCOPG2_AVAILABLE:
+        raise RuntimeError('REQUIRE_DATABASE is enabled but psycopg2 is unavailable')
+    return bool(database_url) and PSYCOPG2_AVAILABLE
 
 
 def _get_conn():
