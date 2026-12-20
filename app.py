@@ -737,8 +737,12 @@ def stripe_webhook():
                 'stripe_session': session_id,
             })
 
+        # Monitoring usa el motor de profundidad Pro para el escaneo inicial y las reevaluaciones.
+        # El plan comercial se conserva como 'monitoring' en la base de datos y Stripe.
+        scan_depth = 'pro' if effective_plan == 'monitoring' else effective_plan
+
         try:
-            pdf_result = generate_pdf_with_id(effective_domain, report_id, depth=effective_plan)
+            pdf_result = generate_pdf_with_id(effective_domain, report_id, depth=scan_depth)
             pdf_file = pdf_result['pdf_filename']
             pdf_path = pdf_result['pdf_path']
             email_ok = send_report_email(customer_email, pdf_path, effective_domain, report_id)
