@@ -128,29 +128,53 @@ alter table public.subscriptions enable row level security;
 drop policy if exists domains_select_org on public.domains;
 create policy domains_select_org on public.domains
   for select to authenticated using (private.is_org_member(organization_id));
-drop policy if exists domains_write_analysts on public.domains;
-create policy domains_write_analysts on public.domains
-  for all to authenticated
+drop policy if exists domains_insert_analysts on public.domains;
+create policy domains_insert_analysts on public.domains
+  for insert to authenticated
+  with check (private.has_org_role(organization_id, array['owner','admin','analyst']));
+drop policy if exists domains_update_analysts on public.domains;
+create policy domains_update_analysts on public.domains
+  for update to authenticated
   using (private.has_org_role(organization_id, array['owner','admin','analyst']))
   with check (private.has_org_role(organization_id, array['owner','admin','analyst']));
+drop policy if exists domains_delete_admins on public.domains;
+create policy domains_delete_admins on public.domains
+  for delete to authenticated
+  using (private.has_org_role(organization_id, array['owner','admin']));
 
 drop policy if exists scans_select_org on public.scans;
 create policy scans_select_org on public.scans
   for select to authenticated using (private.is_org_member(organization_id));
-drop policy if exists scans_write_analysts on public.scans;
-create policy scans_write_analysts on public.scans
-  for all to authenticated
+drop policy if exists scans_insert_analysts on public.scans;
+create policy scans_insert_analysts on public.scans
+  for insert to authenticated
+  with check (private.has_org_role(organization_id, array['owner','admin','analyst']));
+drop policy if exists scans_update_analysts on public.scans;
+create policy scans_update_analysts on public.scans
+  for update to authenticated
   using (private.has_org_role(organization_id, array['owner','admin','analyst']))
   with check (private.has_org_role(organization_id, array['owner','admin','analyst']));
+drop policy if exists scans_delete_admins on public.scans;
+create policy scans_delete_admins on public.scans
+  for delete to authenticated
+  using (private.has_org_role(organization_id, array['owner','admin']));
 
 drop policy if exists findings_select_org on public.findings;
 create policy findings_select_org on public.findings
   for select to authenticated using (private.is_org_member(organization_id));
-drop policy if exists findings_write_analysts on public.findings;
-create policy findings_write_analysts on public.findings
-  for all to authenticated
+drop policy if exists findings_insert_analysts on public.findings;
+create policy findings_insert_analysts on public.findings
+  for insert to authenticated
+  with check (private.has_org_role(organization_id, array['owner','admin','analyst']));
+drop policy if exists findings_update_analysts on public.findings;
+create policy findings_update_analysts on public.findings
+  for update to authenticated
   using (private.has_org_role(organization_id, array['owner','admin','analyst']))
   with check (private.has_org_role(organization_id, array['owner','admin','analyst']));
+drop policy if exists findings_delete_admins on public.findings;
+create policy findings_delete_admins on public.findings
+  for delete to authenticated
+  using (private.has_org_role(organization_id, array['owner','admin']));
 
 -- Payment and subscription state is written only by the trusted backend/webhook.
 drop policy if exists payment_orders_select_org on public.payment_orders;
