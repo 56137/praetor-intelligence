@@ -21,6 +21,9 @@ create table if not exists public.domains (
   constraint domains_org_id_unique unique (organization_id, id)
 );
 
+create unique index if not exists reports_org_id_id_unique
+  on public.reports(organization_id, id);
+
 create table if not exists public.scans (
   id uuid primary key default gen_random_uuid(),
   organization_id uuid not null,
@@ -44,7 +47,7 @@ create table if not exists public.scans (
     references public.domains(organization_id, id) on delete cascade,
   constraint scans_report_same_org_fk
     foreign key (organization_id, report_id)
-    references public.reports(organization_id, id) on delete set null,
+    references public.reports(organization_id, id) on delete restrict,
   constraint scans_org_id_unique unique (organization_id, id)
 );
 
