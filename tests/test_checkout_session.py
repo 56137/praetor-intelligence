@@ -21,10 +21,10 @@ class CheckoutSessionTests(unittest.TestCase):
         self.db_url_patch.start()
         self.stripe_key_patch.start()
         self.price_env_patch = patch.dict(os.environ, {
-            "STRIPE_PRICE_EXPRESS": "price_test_express",
-            "STRIPE_PRICE_PRO": "price_test_pro",
-            "STRIPE_PRICE_CORPORATE": "price_test_corporate",
-            "STRIPE_PRICE_MONITORING": "price_test_monitoring",
+            "STRIPE_TEST_PRICE_EXPRESS": "price_test_express",
+            "STRIPE_TEST_PRICE_PRO": "price_test_pro",
+            "STRIPE_TEST_PRICE_CORPORATE": "price_test_corporate",
+            "STRIPE_TEST_PRICE_MONITORING": "price_test_monitoring",
         })
         self.price_env_patch.start()
         self.client = app_module.app.test_client()
