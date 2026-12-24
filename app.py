@@ -613,10 +613,14 @@ def create_checkout_session():
         if not re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$', email):
             email = ''
         plan = str(data.get('plan', 'express')).lower()
-        plan_prices = {'express': 299900, 'pro': 699900, 'corporate': 1099900, 'monitoring': 399900}
-        if plan not in plan_prices:
-            return jsonify({'error': 'Plan no válido'}), 400
-        price_amount = plan_prices[plan]
+        plan_price_ids = {
+            'express': os.getenv('STRIPE_PRICE_EXPRESS', 'price_1UBNp8LJ3F2mTjg0ItHGHojp'),
+            'pro': os.getenv('STRIPE_PRICE_PRO', 'price_1UBNpBLJ3F2mTjg0iL6k7VXE'),
+            'corporate': os.getenv('STRIPE_PRICE_CORPORATE', 'price_1UBNpELJ3F2mTjg0WQtvVCAc'),
+            'monitoring': os.getenv('STRIPE_PRICE_MONITORING', 'price_1UBNpILJ3F2mTjg0gGQUxnqJ'),
+        }
+        if plan not in plan_price_ids or not plan_price_ids[plan]:
+            return jsonify({'error': 'Plan no válido o precio de Stripe no configurado'}), 400
 
         report_id = uuid.uuid4().hex
 
@@ -634,15 +638,7 @@ def create_checkout_session():
 
         session = stripe.checkout.Session.create(
             line_items=[{
-                'price_data': {
-                    'currency': os.getenv('STRIPE_CURRENCY', 'mxn'),
-                    'product_data': {
-                        'name': f'PRAETOR Report - {domain}',
-                        'description': f'Security analysis report for {domain}'
-                    },
-                    'unit_amount': price_amount,
-                    **({'recurring': {'interval': 'month'}} if plan == 'monitoring' else {}),
-                },
+                'price': plan_price_ids[plan],
                 'quantity': 1,
             }],
             mode=('subscription' if plan == 'monitoring' else 'payment'),
