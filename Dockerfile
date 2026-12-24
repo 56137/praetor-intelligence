@@ -3,7 +3,9 @@ FROM python:3.11-slim
 
 # Logs en tiempo real y sin archivos .pyc
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    HOME=/tmp \
+    TMPDIR=/tmp
 
 WORKDIR /app
 
