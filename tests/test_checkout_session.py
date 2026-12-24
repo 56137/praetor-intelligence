@@ -117,7 +117,7 @@ class CheckoutSessionTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.get_json()["error"], "Plan no válido")
+        self.assertEqual(response.get_json()["error"], "Plan no válido o precio de Stripe no configurado")
         create_session.assert_not_called()
 
     def test_private_ip_or_internal_domain_rejected_before_stripe(self):
