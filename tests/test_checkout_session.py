@@ -1,5 +1,6 @@
 """Regression tests for PRAETOR's Stripe Checkout session creation."""
 
+import os
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -19,9 +20,17 @@ class CheckoutSessionTests(unittest.TestCase):
         self.base_dir_patch.start()
         self.db_url_patch.start()
         self.stripe_key_patch.start()
+        self.price_env_patch = patch.dict(os.environ, {
+            "STRIPE_PRICE_EXPRESS": "price_test_express",
+            "STRIPE_PRICE_PRO": "price_test_pro",
+            "STRIPE_PRICE_CORPORATE": "price_test_corporate",
+            "STRIPE_PRICE_MONITORING": "price_test_monitoring",
+        })
+        self.price_env_patch.start()
         self.client = app_module.app.test_client()
 
     def tearDown(self):
+        self.price_env_patch.stop()
         self.stripe_key_patch.stop()
         self.db_url_patch.stop()
         self.base_dir_patch.stop()
@@ -60,7 +69,7 @@ class CheckoutSessionTests(unittest.TestCase):
         self.assertEqual(kwargs["mode"], "payment")
         self.assertEqual(
             kwargs["line_items"][0]["price"],
-            "price_1UBNp8LJ3F2mTjg0ItHGHojp",
+            "price_test_express",
         )
         self.assertNotIn("price_data", kwargs["line_items"][0])
         self.assertEqual(kwargs["metadata"]["plan"], "express")
@@ -94,7 +103,7 @@ class CheckoutSessionTests(unittest.TestCase):
         self.assertEqual(kwargs["mode"], "subscription")
         self.assertEqual(
             kwargs["line_items"][0]["price"],
-            "price_1UBNpILJ3F2mTjg0gGQUxnqJ",
+            "price_test_monitoring",
         )
         self.assertEqual(kwargs["mode"], "subscription")
         self.assertNotIn("price_data", kwargs["line_items"][0])
@@ -117,7 +126,7 @@ class CheckoutSessionTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.get_json()["error"], "Plan no válido o precio de Stripe no configurado")
+        self.assertEqual(response.get_json()["error"], "Plan no válido")
         create_session.assert_not_called()
 
     def test_private_ip_or_internal_domain_rejected_before_stripe(self):
