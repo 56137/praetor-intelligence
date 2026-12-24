@@ -58,8 +58,11 @@ class CheckoutSessionTests(unittest.TestCase):
         kwargs = create_session.call_args.kwargs
         self.assertNotIn("payment_method_types", kwargs)
         self.assertEqual(kwargs["mode"], "payment")
-        self.assertEqual(kwargs["line_items"][0]["price_data"]["currency"], "mxn")
-        self.assertEqual(kwargs["line_items"][0]["price_data"]["unit_amount"], 299900)
+        self.assertEqual(
+            kwargs["line_items"][0]["price"],
+            "price_1UBNp8LJ3F2mTjg0ItHGHojp",
+        )
+        self.assertNotIn("price_data", kwargs["line_items"][0])
         self.assertEqual(kwargs["metadata"]["plan"], "express")
 
     def test_monitoring_checkout_keeps_subscription_pricing(self):
@@ -90,10 +93,11 @@ class CheckoutSessionTests(unittest.TestCase):
         self.assertNotIn("payment_method_types", kwargs)
         self.assertEqual(kwargs["mode"], "subscription")
         self.assertEqual(
-            kwargs["line_items"][0]["price_data"]["recurring"],
-            {"interval": "month"},
+            kwargs["line_items"][0]["price"],
+            "price_1UBNpILJ3F2mTjg0gGQUxnqJ",
         )
-        self.assertEqual(kwargs["line_items"][0]["price_data"]["unit_amount"], 399900)
+        self.assertEqual(kwargs["mode"], "subscription")
+        self.assertNotIn("price_data", kwargs["line_items"][0])
 
     def test_unknown_plan_is_rejected_without_calling_stripe(self):
         with patch.object(
