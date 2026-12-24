@@ -92,10 +92,12 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
         const reportId = '{{ report_id }}';
         const analyticsTxId = '{{ analytics_tx_id }}';
         const verifiedPlan = '{{ plan }}';
-        const verifiedAmount = Number('{{ amount }}') || 2999;
-        const verifiedCurrency = '{{ currency }}' || 'MXN';
+        const verifiedAmountMinor = Number('{{ amount }}');
+        const verifiedAmount = Number.isFinite(verifiedAmountMinor) ? verifiedAmountMinor / 100 : null;
+        const verifiedCurrency = '{{ currency }}';
         window.dataLayer = window.dataLayer || [];
-        if (analyticsTxId && !sessionStorage.getItem('praetor_purchase_' + analyticsTxId)) {
+        if (analyticsTxId && verifiedAmount !== null && verifiedCurrency &&
+            !sessionStorage.getItem('praetor_purchase_' + analyticsTxId)) {
             window.dataLayer.push({
                 event: 'purchase',
                 transaction_id: analyticsTxId,
