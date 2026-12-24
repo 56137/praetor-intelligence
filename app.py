@@ -628,13 +628,13 @@ def create_checkout_session():
             'corporate': 'price_1UBNpELJ3F2mTjg0WQtvVCAc',
             'monitoring': 'price_1UBNpILJ3F2mTjg0gGQUxnqJ',
         }
-        configured_price = os.getenv(price_env_names[plan], '').strip()
         if stripe_key.startswith('sk_live_'):
-            price_id = configured_price or price_fallbacks[plan]
+            price_id = os.getenv(price_env_names[plan], '').strip() or price_fallbacks[plan]
         elif stripe_key.startswith('sk_test_'):
-            price_id = configured_price
+            test_price_env_name = price_env_names[plan].replace('STRIPE_PRICE_', 'STRIPE_TEST_PRICE_')
+            price_id = os.getenv(test_price_env_name, '').strip()
         else:
-            price_id = configured_price
+            return jsonify({'error': 'Clave de Stripe no válida para Checkout'}), 503
 
         if not price_id:
             return jsonify({'error': 'Precio de Stripe no configurado para este entorno'}), 503
