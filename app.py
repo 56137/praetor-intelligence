@@ -655,7 +655,7 @@ def create_checkout_session():
 
         session = stripe.checkout.Session.create(
             line_items=[{
-                'price': plan_price_ids[plan],
+                'price': price_id,
                 'quantity': 1,
             }],
             mode=('subscription' if plan == 'monitoring' else 'payment'),
