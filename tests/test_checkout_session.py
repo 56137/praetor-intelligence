@@ -1,5 +1,6 @@
 """Regression tests for PRAETOR's Stripe Checkout session creation."""
 
+import os
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -19,9 +20,17 @@ class CheckoutSessionTests(unittest.TestCase):
         self.base_dir_patch.start()
         self.db_url_patch.start()
         self.stripe_key_patch.start()
+        self.price_env_patch = patch.dict(os.environ, {
+            "STRIPE_TEST_PRICE_EXPRESS": "price_test_express",
+            "STRIPE_TEST_PRICE_PRO": "price_test_pro",
+            "STRIPE_TEST_PRICE_CORPORATE": "price_test_corporate",
+            "STRIPE_TEST_PRICE_MONITORING": "price_test_monitoring",
+        })
+        self.price_env_patch.start()
         self.client = app_module.app.test_client()
 
     def tearDown(self):
+        self.price_env_patch.stop()
         self.stripe_key_patch.stop()
         self.db_url_patch.stop()
         self.base_dir_patch.stop()
@@ -58,8 +67,11 @@ class CheckoutSessionTests(unittest.TestCase):
         kwargs = create_session.call_args.kwargs
         self.assertNotIn("payment_method_types", kwargs)
         self.assertEqual(kwargs["mode"], "payment")
-        self.assertEqual(kwargs["line_items"][0]["price_data"]["currency"], "mxn")
-        self.assertEqual(kwargs["line_items"][0]["price_data"]["unit_amount"], 299900)
+        self.assertEqual(
+            kwargs["line_items"][0]["price"],
+            "price_test_express",
+        )
+        self.assertNotIn("price_data", kwargs["line_items"][0])
         self.assertEqual(kwargs["metadata"]["plan"], "express")
 
     def test_monitoring_checkout_keeps_subscription_pricing(self):
@@ -90,10 +102,11 @@ class CheckoutSessionTests(unittest.TestCase):
         self.assertNotIn("payment_method_types", kwargs)
         self.assertEqual(kwargs["mode"], "subscription")
         self.assertEqual(
-            kwargs["line_items"][0]["price_data"]["recurring"],
-            {"interval": "month"},
+            kwargs["line_items"][0]["price"],
+            "price_test_monitoring",
         )
-        self.assertEqual(kwargs["line_items"][0]["price_data"]["unit_amount"], 399900)
+        self.assertEqual(kwargs["mode"], "subscription")
+        self.assertNotIn("price_data", kwargs["line_items"][0])
 
     def test_unknown_plan_is_rejected_without_calling_stripe(self):
         with patch.object(

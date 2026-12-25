@@ -613,10 +613,31 @@ def create_checkout_session():
         if not re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$', email):
             email = ''
         plan = str(data.get('plan', 'express')).lower()
-        plan_prices = {'express': 299900, 'pro': 699900, 'corporate': 1099900, 'monitoring': 399900}
-        if plan not in plan_prices:
+        if plan not in ('express', 'pro', 'corporate', 'monitoring'):
             return jsonify({'error': 'Plan no válido'}), 400
-        price_amount = plan_prices[plan]
+
+        price_env_names = {
+            'express': 'STRIPE_PRICE_EXPRESS',
+            'pro': 'STRIPE_PRICE_PRO',
+            'corporate': 'STRIPE_PRICE_CORPORATE',
+            'monitoring': 'STRIPE_PRICE_MONITORING',
+        }
+        price_fallbacks = {
+            'express': 'price_1UBNp8LJ3F2mTjg0ItHGHojp',
+            'pro': 'price_1UBNpBLJ3F2mTjg0iL6k7VXE',
+            'corporate': 'price_1UBNpELJ3F2mTjg0WQtvVCAc',
+            'monitoring': 'price_1UBNpILJ3F2mTjg0gGQUxnqJ',
+        }
+        if stripe_key.startswith('sk_live_'):
+            price_id = os.getenv(price_env_names[plan], '').strip() or price_fallbacks[plan]
+        elif stripe_key.startswith('sk_test_'):
+            test_price_env_name = price_env_names[plan].replace('STRIPE_PRICE_', 'STRIPE_TEST_PRICE_')
+            price_id = os.getenv(test_price_env_name, '').strip()
+        else:
+            return jsonify({'error': 'Clave de Stripe no válida para Checkout'}), 503
+
+        if not price_id:
+            return jsonify({'error': 'Precio de Stripe no configurado para este entorno'}), 503
 
         report_id = uuid.uuid4().hex
 
@@ -634,19 +655,16 @@ def create_checkout_session():
 
         session = stripe.checkout.Session.create(
             line_items=[{
-                'price_data': {
-                    'currency': os.getenv('STRIPE_CURRENCY', 'mxn'),
-                    'product_data': {
-                        'name': f'PRAETOR Report - {domain}',
-                        'description': f'Security analysis report for {domain}'
-                    },
-                    'unit_amount': price_amount,
-                    **({'recurring': {'interval': 'month'}} if plan == 'monitoring' else {}),
-                },
+                'price': price_id,
                 'quantity': 1,
             }],
             mode=('subscription' if plan == 'monitoring' else 'payment'),
             customer_creation='always',
+            custom_text={
+                'submit': {
+                    'message': f'La auditoría se realizará para el dominio: {domain}. Verifica que sea correcto antes de pagar.'
+                }
+            },
             success_url=f'{BASE_URL}/success/{report_id}?domain={domain}&plan={plan}',
             cancel_url=f'{BASE_URL}',
             metadata={
@@ -815,9 +833,19 @@ def success_page(report_id):
         return jsonify({'error': 'Report not found'}), 404
     pdf_file = os.path.basename(lead.get('pdf_file') or f"REPORT_{report_id}.pdf")
     verified_plan = str(lead.get('plan') or 'express').lower()
-    plan_amounts_mxn = {'express': 2999, 'pro': 6999, 'corporate': 10999, 'monitoring': 3999}
-    verified_amount = plan_amounts_mxn.get(verified_plan, 2999)
-    verified_currency = os.getenv('STRIPE_CURRENCY', 'mxn').upper()
+    verified_amount = None
+    verified_currency = None
+    stripe_session_id = lead.get('stripe_session')
+    stripe_key = _configured_stripe_secret_key()
+    if stripe_session_id and stripe_key:
+        try:
+            stripe.api_key = stripe_key
+            checkout_session = stripe.checkout.Session.retrieve(stripe_session_id)
+            if checkout_session.get('payment_status') in ('paid', 'no_payment_required'):
+                verified_amount = checkout_session.get('amount_total')
+                verified_currency = (checkout_session.get('currency') or '').upper() or None
+        except Exception as exc:
+            logger.warning(f'Could not retrieve authoritative Checkout amount for {report_id}: {exc}')
     analytics_tx_id = hashlib.sha256(f"praetor-tx:{report_id}".encode('utf-8')).hexdigest()[:16]
 
     if os.path.exists(TEMPLATE_FILE):
@@ -827,8 +855,8 @@ def success_page(report_id):
         html_content = html_content.replace('{{ pdf_file }}', pdf_file or '')
         html_content = html_content.replace('{{ analytics_tx_id }}', analytics_tx_id)
         html_content = html_content.replace('{{ plan }}', verified_plan)
-        html_content = html_content.replace('{{ amount }}', str(verified_amount))
-        html_content = html_content.replace('{{ currency }}', verified_currency)
+        html_content = html_content.replace('{{ amount }}', '' if verified_amount is None else str(verified_amount))
+        html_content = html_content.replace('{{ currency }}', verified_currency or '')
         return html_content, 200, {'Content-Type': 'text/html'}
 
     return f"""
