@@ -162,7 +162,7 @@ class BilingualSeoAndAnalyticsTests(unittest.TestCase):
             url="https://checkout.stripe.com/c/pay/cs_test_bilingual_1",
         )
         import app as app_module
-        with patch.dict(os.environ, {"STRIPE_TEST_PRICE_EXPRESS": "price_test_bilingual"}), patch.object(app_module, "STRIPE_SECRET_KEY", "sk_test_bilingual"), patch.object(
+        with patch.dict(os.environ, {"STRIPE_TEST_PRICE_PRO": "price_test_bilingual"}), patch.object(app_module, "STRIPE_SECRET_KEY", "sk_test_bilingual"), patch.object(
             app_module, "DATABASE_URL", ""
         ), patch.object(
             app_module.stripe.checkout.Session, "create", return_value=fake_session
