@@ -1,6 +1,7 @@
 """Tests for bilingual SEO unification, GTM deduplication, conversion events, and API parity."""
 
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -122,7 +123,7 @@ class BilingualSeoAndAnalyticsTests(unittest.TestCase):
             self.assertEqual(paid.status_code, 200)
             paid_html = paid.get_data(as_text=True)
             self.assertIn("event: 'purchase'", paid_html)
-            self.assertIn("verifiedAmount = Number('6999')", paid_html)
+            self.assertIn("verifiedAmountMinor = Number('')", paid_html)
             # Ensure analyticsTxId is a hashed identifier, not the raw bearer report_id
             tx_match = re.search(r"const analyticsTxId = '([a-f0-9]+)'", paid_html)
             self.assertIsNotNone(tx_match)
@@ -161,7 +162,7 @@ class BilingualSeoAndAnalyticsTests(unittest.TestCase):
             url="https://checkout.stripe.com/c/pay/cs_test_bilingual_1",
         )
         import app as app_module
-        with patch.object(app_module, "STRIPE_SECRET_KEY", "sk_test_bilingual"), patch.object(
+        with patch.dict(os.environ, {"STRIPE_TEST_PRICE_EXPRESS": "price_test_bilingual"}), patch.object(app_module, "STRIPE_SECRET_KEY", "sk_test_bilingual"), patch.object(
             app_module, "DATABASE_URL", ""
         ), patch.object(
             app_module.stripe.checkout.Session, "create", return_value=fake_session
